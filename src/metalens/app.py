@@ -41,6 +41,11 @@ from metalens.metadata import (
     metadata_group,
     parse_metadata_json,
 )
+from metalens.metadata_io import (
+    load_metadata_export,
+    serialize_metadata_csv,
+    serialize_metadata_json,
+)
 from metalens.preview import FilePreviewWidget
 from metalens.settings_dialog import SettingsDialog
 from metalens.table_filter import (
@@ -100,6 +105,13 @@ class MainWindow(QMainWindow):
         self.status_label.setWordWrap(True)
         self.select_files_button = QPushButton("Choose files")
         self.select_files_button.clicked.connect(self._choose_files)
+        self.import_button = QPushButton("Import…")
+        self.import_button.setToolTip("Import metadata from a CSV or JSON file.")
+        self.import_button.clicked.connect(self._import_metadata)
+        self.export_button = QPushButton("Export…")
+        self.export_button.setToolTip("Export the comparison to a CSV or JSON file.")
+        self.export_button.setEnabled(False)
+        self.export_button.clicked.connect(self._export_metadata)
         self.remove_selected_button = QPushButton("Remove selected")
         self.remove_selected_button.setEnabled(False)
         self.remove_selected_button.setToolTip(
@@ -172,6 +184,8 @@ class MainWindow(QMainWindow):
 
         buttons = QHBoxLayout()
         buttons.addWidget(self.select_files_button)
+        buttons.addWidget(self.import_button)
+        buttons.addWidget(self.export_button)
         buttons.addWidget(self.remove_selected_button)
         buttons.addWidget(QLabel("File group:"))
         buttons.addWidget(self.category_selector)
@@ -271,11 +285,80 @@ class MainWindow(QMainWindow):
         self.category_selector.setEnabled(False)
         self.column_filter_button.setEnabled(False)
         self.select_files_button.setEnabled(False)
+        self.import_button.setEnabled(False)
+        self.export_button.setEnabled(False)
         self.status_label.setText(f"Extracting metadata from {len(file_paths)} files…")
         self.progress_bar.show()
         self.process.setProgram(self.exiftool_path or "exiftool")
         self.process.setArguments(["-json", "-G1", "-s", *file_paths])
         self.process.start()
+
+    def _import_metadata(self) -> None:
+        """Append metadata records from one or more JSON or CSV exports."""
+        if self._extraction_running:
+            return
+        file_paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Import metadata",
+            "",
+            "Metadata exports (*.json *.csv);;JSON files (*.json);;CSV files (*.csv)",
+        )
+        if not file_paths:
+            return
+
+        try:
+            records = [
+                record
+                for file_path in file_paths
+                for record in load_metadata_export(Path(file_path))
+            ]
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            self.status_label.setText(f"Could not import metadata: {error}")
+            return
+
+        if not records:
+            self.status_label.setText("The selected files contained no metadata.")
+            return
+        self._append_metadata_records(records)
+        self.status_label.setText(f"Imported metadata for {len(records)} files.")
+
+    def _export_metadata(self) -> None:
+        """Export all loaded comparison records to JSON or CSV."""
+        if self._extraction_running or not self.metadata_records:
+            return
+
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export metadata comparison",
+            "metadata-comparison.json",
+            "JSON files (*.json);;CSV files (*.csv)",
+            "JSON files (*.json)",
+        )
+        if not file_path:
+            return
+
+        target = Path(file_path)
+        suffix = target.suffix.casefold()
+        if not suffix:
+            suffix = ".csv" if selected_filter.startswith("CSV") else ".json"
+            target = target.with_name(f"{target.name}{suffix}")
+        if suffix == ".json":
+            content = serialize_metadata_json(self.metadata_records)
+        elif suffix == ".csv":
+            content = serialize_metadata_csv(self.metadata_records)
+        else:
+            self.status_label.setText("Choose a .json or .csv file for export.")
+            return
+
+        try:
+            target.write_text(content, encoding="utf-8")
+        except OSError as error:
+            self.status_label.setText(f"Could not export metadata: {error}")
+            return
+        self.status_label.setText(
+            f"Exported metadata for {len(self.metadata_records)} files "
+            f"to {target.name}."
+        )
 
     def _on_process_finished(
         self,
@@ -325,6 +408,8 @@ class MainWindow(QMainWindow):
         self._extraction_running = False
         self.progress_bar.hide()
         self.select_files_button.setEnabled(bool(self.exiftool_path))
+        self.import_button.setEnabled(True)
+        self.export_button.setEnabled(bool(self.metadata_records))
         self.category_selector.setEnabled(bool(self.metadata_groups))
         group = self.metadata_groups.get(self.active_metadata_group or "")
         self.column_filter_button.setEnabled(bool(group and group.available_columns))
@@ -338,6 +423,7 @@ class MainWindow(QMainWindow):
     def _populate_metadata_table(self, records: list[MetadataFile]) -> None:
         """Group files according to the selected policy and prepare their tables."""
         self.metadata_records = list(records)
+        self.export_button.setEnabled(bool(records))
         grouped_records: dict[str, list[MetadataFile]] = {}
         for record in self.metadata_records:
             group_name = metadata_group(record.path, self.grouping_policy)

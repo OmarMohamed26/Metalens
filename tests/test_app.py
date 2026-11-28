@@ -7,6 +7,7 @@ from PySide6.QtPdfWidgets import QPdfView
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QFileDialog,
     QHeaderView,
     QMessageBox,
     QTableWidgetItem,
@@ -19,6 +20,11 @@ from metalens import app
 from metalens.column_filter import ColumnFilterDialog
 from metalens.exiftool import find_exiftool, installation_instructions
 from metalens.metadata import GroupingPolicy, MetadataFile
+from metalens.metadata_io import (
+    load_metadata_export,
+    serialize_metadata_csv,
+    serialize_metadata_json,
+)
 from metalens.settings_dialog import SettingsDialog
 from metalens.table_filter import FilterableHeaderView, MetadataValueFilterDialog
 
@@ -187,6 +193,75 @@ def test_metadata_table_compares_tags_across_files(
     assert table.horizontalHeader().isFirstSectionMovable()
     assert table.horizontalHeader().defaultAlignment() & Qt.AlignmentFlag.AlignHCenter
     assert window.column_filter_button.isEnabled()
+
+
+@pytest.mark.parametrize("suffix", [".json", ".csv"])
+def test_import_button_appends_metadata_without_exiftool(
+    qtbot: QtBot,
+    monkeypatch,
+    tmp_path,
+    suffix: str,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: None)
+    existing = MetadataFile(path="/photos/existing.jpg", tags={"EXIF:Make": "Canon"})
+    imported = MetadataFile(path="/photos/imported.jpg", tags={"EXIF:Make": "Nikon"})
+    import_path = tmp_path / f"metadata{suffix}"
+    content = (
+        serialize_metadata_json([imported])
+        if suffix == ".json"
+        else serialize_metadata_csv([imported])
+    )
+    import_path.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileNames",
+        lambda *_args: ([str(import_path)], ""),
+    )
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window._populate_metadata_table([existing])
+
+    window.import_button.click()
+
+    assert window.metadata_records == [existing, imported]
+    assert window.status_label.text() == "Imported metadata for 1 files."
+    assert window.export_button.isEnabled()
+
+
+@pytest.mark.parametrize(
+    ("suffix", "selected_filter"),
+    [
+        (".json", "JSON files (*.json)"),
+        (".csv", "CSV files (*.csv)"),
+    ],
+)
+def test_export_button_saves_all_comparison_groups(
+    qtbot: QtBot,
+    monkeypatch,
+    tmp_path,
+    suffix: str,
+    selected_filter: str,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    records = [
+        MetadataFile(path="/photos/image.jpg", tags={"EXIF:Make": "Canon"}),
+        MetadataFile(path="/documents/report.pdf", tags={"PDF:Title": "Report"}),
+    ]
+    output_base = tmp_path / "comparison"
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda *_args: (str(output_base), selected_filter),
+    )
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window._populate_metadata_table(records)
+
+    window.export_button.click()
+
+    exported_path = tmp_path / f"comparison{suffix}"
+    assert load_metadata_export(exported_path) == records
+    assert "Exported metadata for 2 files" in window.status_label.text()
 
 
 def test_header_sorting_orders_numeric_values_and_keeps_file_actions_correct(
