@@ -212,11 +212,14 @@ def test_import_button_appends_metadata_without_exiftool(
         else serialize_metadata_csv([imported])
     )
     import_path.write_text(content, encoding="utf-8")
-    monkeypatch.setattr(
-        QFileDialog,
-        "getOpenFileNames",
-        lambda *_args: ([str(import_path)], ""),
-    )
+    dialog_options = {}
+
+    def choose_import(*args):
+        dialog_options["title"] = args[1]
+        dialog_options["filter"] = args[3]
+        return [str(import_path)], ""
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", choose_import)
     window = app.MainWindow()
     qtbot.addWidget(window)
     window._populate_metadata_table([existing])
@@ -225,22 +228,22 @@ def test_import_button_appends_metadata_without_exiftool(
 
     assert window.metadata_records == [existing, imported]
     assert window.status_label.text() == "Imported metadata for 1 files."
+    assert dialog_options == {
+        "title": "Import metadata",
+        "filter": "Metadata exports (*.json *.csv);;JSON files (*.json);;CSV files (*.csv)",
+    }
     assert window.export_button.isEnabled()
 
 
 @pytest.mark.parametrize(
-    ("suffix", "selected_filter"),
-    [
-        (".json", "JSON files (*.json)"),
-        (".csv", "CSV files (*.csv)"),
-    ],
+    "suffix",
+    [".json", ".csv"],
 )
 def test_export_button_saves_all_comparison_groups(
     qtbot: QtBot,
     monkeypatch,
     tmp_path,
     suffix: str,
-    selected_filter: str,
 ) -> None:
     monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
     records = [
@@ -248,11 +251,18 @@ def test_export_button_saves_all_comparison_groups(
         MetadataFile(path="/documents/report.pdf", tags={"PDF:Title": "Report"}),
     ]
     output_base = tmp_path / "comparison"
-    monkeypatch.setattr(
-        QFileDialog,
-        "getSaveFileName",
-        lambda *_args: (str(output_base), selected_filter),
-    )
+    dialog_options = {}
+
+    def choose_export(*args):
+        dialog_options["title"] = args[1]
+        dialog_options["filter"] = args[3]
+        dialog_options["selected_filter"] = args[4]
+        selected_filter = (
+            "CSV files (*.csv)" if suffix == ".csv" else "JSON files (*.json)"
+        )
+        return str(output_base), selected_filter
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", choose_export)
     window = app.MainWindow()
     qtbot.addWidget(window)
     window._populate_metadata_table(records)
@@ -261,6 +271,11 @@ def test_export_button_saves_all_comparison_groups(
 
     exported_path = tmp_path / f"comparison{suffix}"
     assert load_metadata_export(exported_path) == records
+    assert dialog_options == {
+        "title": "Export metadata comparison",
+        "filter": "JSON files (*.json);;CSV files (*.csv)",
+        "selected_filter": "JSON files (*.json)",
+    }
     assert "Exported metadata for 2 files" in window.status_label.text()
 
 

@@ -10,9 +10,9 @@ sparse comparisons. File-type categories and extensions are configured in
 extensions are grouped separately.
 Choose more files to append them to the comparison. Select one or more table
 rows and choose **Remove selected** to remove those files.
-Use **Import…** to append metadata from JSON or CSV exports, or **Export…** to
-save the full comparison in either format. JSON preserves value types; CSV
-imports values as text.
+Use **Import…** to append metadata from JSON or CSV exports. **Export…** opens a
+save dialog where you can choose JSON or CSV for the full comparison. JSON
+preserves value types; CSV imports values as text.
 Selecting a row opens a resizable preview pane to the right of the table for supported
 images, video, and PDFs; drag the divider to adjust its width, and clearing the
 selection hides the pane. Video previews show the first frame before playback and

@@ -339,16 +339,18 @@ class MainWindow(QMainWindow):
 
         target = Path(file_path)
         suffix = target.suffix.casefold()
-        if not suffix:
+        if suffix not in {".json", ".csv"}:
             suffix = ".csv" if selected_filter.startswith("CSV") else ".json"
-            target = target.with_name(f"{target.name}{suffix}")
+        if target.suffix.casefold() != suffix:
+            target = (
+                target.with_suffix(suffix)
+                if target.suffix
+                else target.with_name(f"{target.name}{suffix}")
+            )
         if suffix == ".json":
             content = serialize_metadata_json(self.metadata_records)
-        elif suffix == ".csv":
-            content = serialize_metadata_csv(self.metadata_records)
         else:
-            self.status_label.setText("Choose a .json or .csv file for export.")
-            return
+            content = serialize_metadata_csv(self.metadata_records)
 
         try:
             target.write_text(content, encoding="utf-8")
