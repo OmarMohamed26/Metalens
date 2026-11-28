@@ -6,6 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import QProcess, QSize, Qt
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from metalens.column_filter import ColumnFilterDialog
 from metalens.exiftool import find_exiftool, installation_instructions
 from metalens.metadata import (
     MetadataFile,
@@ -41,10 +43,20 @@ class MainWindow(QMainWindow):
         self.resize(1100, 650)
 
         self.exiftool_path = find_exiftool()
+        self.metadata_records: list[MetadataFile] = []
+        self.available_metadata_columns: list[str] = []
+        self.selected_metadata_columns: set[str] = set()
+        self.metadata_column_order: list[str | None] = [None]
+        self.displayed_metadata_columns: list[str | None] = []
+        self._rendering_metadata_table = False
+
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
         self.select_files_button = QPushButton("Choose files")
         self.select_files_button.clicked.connect(self._choose_files)
+        self.column_filter_button = QPushButton("Choose columns…")
+        self.column_filter_button.setEnabled(False)
+        self.column_filter_button.clicked.connect(self._show_column_filter)
         self.installation_button = QPushButton("How to install ExifTool")
         self.installation_button.clicked.connect(self._show_installation_help)
 
@@ -66,11 +78,13 @@ class MainWindow(QMainWindow):
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
         header.setMinimumSectionSize(100)
         header.setResizeContentsPrecision(-1)
-        header.setSectionsMovable(False)
+        header.setSectionsMovable(True)
+        header.sectionMoved.connect(self._remember_column_order)
         self.metadata_table.verticalHeader().hide()
 
         buttons = QHBoxLayout()
         buttons.addWidget(self.select_files_button)
+        buttons.addWidget(self.column_filter_button)
         buttons.addWidget(self.installation_button)
         buttons.addStretch()
 
@@ -124,6 +138,8 @@ class MainWindow(QMainWindow):
         self.metadata_table.clear()
         self.metadata_table.setRowCount(0)
         self.metadata_table.setColumnCount(0)
+        self.metadata_records = []
+        self.column_filter_button.setEnabled(False)
         self.select_files_button.setEnabled(False)
         self.status_label.setText(f"Extracting metadata from {len(file_paths)} files…")
         self.progress_bar.show()
@@ -176,31 +192,113 @@ class MainWindow(QMainWindow):
         self.select_files_button.setEnabled(bool(self.exiftool_path))
 
     def _populate_metadata_table(self, records: list[MetadataFile]) -> None:
-        """Render one file per row and one metadata tag per column."""
-        columns = metadata_columns(records)
-        labels = metadata_column_labels(columns)
-        self.metadata_table.clear()
-        self.metadata_table.setRowCount(len(records))
-        self.metadata_table.setColumnCount(len(columns) + 1)
-        self.metadata_table.setHorizontalHeaderLabels(
-            ["File", *(labels[tag] for tag in columns)]
-        )
+        """Store extracted metadata and show all newly available columns."""
+        previous_columns = set(self.available_metadata_columns)
+        available_columns = metadata_columns(records)
+        available_set = set(available_columns)
+        new_columns = available_set - previous_columns
 
-        for row, record in enumerate(records):
-            file_item = QTableWidgetItem(Path(record.path).name)
-            file_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            file_item.setToolTip(record.path)
-            self.metadata_table.setItem(row, 0, file_item)
+        self.metadata_records = records
+        self.available_metadata_columns = available_columns
+        self.selected_metadata_columns = (
+            self.selected_metadata_columns & available_set
+        ) | new_columns
+        for tag in available_columns:
+            if tag not in self.metadata_column_order:
+                self.metadata_column_order.append(tag)
+        self.column_filter_button.setEnabled(bool(available_columns))
+        self._render_metadata_table()
 
-            for column_index, tag in enumerate(columns, start=1):
-                if tag in record.tags:
-                    value = format_metadata_value(record.tags[tag])
-                    item = QTableWidgetItem(value)
+    def _render_metadata_table(self) -> None:
+        """Render the current files using the selected metadata columns."""
+        self._rendering_metadata_table = True
+        try:
+            self._reset_header_order()
+            visible_tags = set(self.available_metadata_columns) & (
+                self.selected_metadata_columns
+            )
+            displayed_columns = [
+                tag
+                for tag in self.metadata_column_order
+                if tag is None or tag in visible_tags
+            ]
+            if None not in displayed_columns:
+                displayed_columns.insert(0, None)
+            for tag in self.available_metadata_columns:
+                if tag in visible_tags and tag not in displayed_columns:
+                    displayed_columns.append(tag)
+
+            self.displayed_metadata_columns = displayed_columns
+            columns = [tag for tag in displayed_columns if tag is not None]
+            labels = metadata_column_labels(columns)
+            self.metadata_table.clear()
+            self.metadata_table.setRowCount(len(self.metadata_records))
+            self.metadata_table.setColumnCount(len(displayed_columns))
+            self.metadata_table.setHorizontalHeaderLabels(
+                ["File" if tag is None else labels[tag] for tag in displayed_columns]
+            )
+
+            for row, record in enumerate(self.metadata_records):
+                for column_index, tag in enumerate(displayed_columns):
+                    if tag is None:
+                        item = QTableWidgetItem(Path(record.path).name)
+                        item.setToolTip(record.path)
+                    elif tag in record.tags:
+                        value = format_metadata_value(record.tags[tag])
+                        item = QTableWidgetItem(value)
+                        item.setToolTip(value)
+                    else:
+                        continue
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    item.setToolTip(value)
                     self.metadata_table.setItem(row, column_index, item)
 
-        self.metadata_table.resizeColumnsToContents()
+            self.metadata_table.resizeColumnsToContents()
+        finally:
+            self._rendering_metadata_table = False
+
+    def _reset_header_order(self) -> None:
+        """Put existing sections in logical order before rebuilding the table."""
+        header = self.metadata_table.horizontalHeader()
+        for logical_index in range(header.count()):
+            visual_index = header.visualIndex(logical_index)
+            if visual_index != logical_index:
+                header.moveSection(visual_index, logical_index)
+
+    def _remember_column_order(
+        self,
+        logical_index: int,
+        old_visual_index: int,
+        new_visual_index: int,
+    ) -> None:
+        """Preserve the visible header order when users drag columns."""
+        if self._rendering_metadata_table:
+            return
+
+        header = self.metadata_table.horizontalHeader()
+        if header.count() != len(self.displayed_metadata_columns):
+            return
+
+        visible_order = [
+            self.displayed_metadata_columns[header.logicalIndex(visual_index)]
+            for visual_index in range(header.count())
+        ]
+        visible_columns = set(self.displayed_metadata_columns)
+        hidden_order = [
+            tag for tag in self.metadata_column_order if tag not in visible_columns
+        ]
+        self.metadata_column_order = visible_order + hidden_order
+
+    def _show_column_filter(self) -> None:
+        """Let the user choose which available metadata tags to display."""
+        labels = metadata_column_labels(self.available_metadata_columns)
+        dialog = ColumnFilterDialog(
+            labels,
+            self.selected_metadata_columns,
+            self,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.selected_metadata_columns = dialog.selected_columns
+            self._render_metadata_table()
 
     def _show_installation_help(self) -> None:
         """Explain how to install ExifTool on the current operating system."""
