@@ -1,0 +1,27 @@
+[project]
+name = "metalens"
+version = "0.1.0"
+description = "A desktop interface for inspecting image metadata with ExifTool."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyside6>=6.8,<7",
+]
+
+[project.scripts]
+metalens = "metalens.app:main"
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<10",
+    "pytest-qt>=4.4,<6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+qt_api = "pyside6"
+addopts = "-ra"
