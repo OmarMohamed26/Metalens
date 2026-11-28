@@ -6,8 +6,8 @@ from metalens.metadata import (
     MetadataFile,
     format_metadata_value,
     metadata_category,
-    metadata_columns,
     metadata_column_labels,
+    metadata_columns,
     parse_metadata_json,
 )
 

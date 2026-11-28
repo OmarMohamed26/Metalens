@@ -55,8 +55,7 @@ class ColumnFilterDialog(QDialog):
         selection_buttons.addStretch()
 
         button_box = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok
-            | QDialogButtonBox.StandardButton.Cancel
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
@@ -85,12 +84,12 @@ class ColumnFilterDialog(QDialog):
             item = self.column_list.item(row)
             item.setHidden(normalized_query not in item.text().casefold())
 
-    def _select_all(self, checked: bool = False) -> None:
+    def _select_all(self, _checked: bool = False) -> None:
         """Check every available metadata column."""
         for row in range(self.column_list.count()):
             self.column_list.item(row).setCheckState(Qt.CheckState.Checked)
 
-    def _clear_selection(self, checked: bool = False) -> None:
+    def _clear_selection(self, _checked: bool = False) -> None:
         """Uncheck every available metadata column."""
         for row in range(self.column_list.count()):
             self.column_list.item(row).setCheckState(Qt.CheckState.Unchecked)

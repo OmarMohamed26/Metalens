@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QHeaderView,
     QMessageBox,
+    QTableWidgetItem,
     QTabWidget,
 )
 from pytestqt.qtbot import QtBot
@@ -14,6 +15,11 @@ from metalens import app
 from metalens.column_filter import ColumnFilterDialog
 from metalens.exiftool import find_exiftool, installation_instructions
 from metalens.metadata import MetadataFile
+
+
+def _required_item(item: QTableWidgetItem | None) -> QTableWidgetItem:
+    assert item is not None
+    return item
 
 
 def test_finds_exiftool_on_path(monkeypatch) -> None:
@@ -122,28 +128,29 @@ def test_metadata_table_compares_tags_across_files(
 
     assert table.rowCount() == 2
     assert table.columnCount() == 5
-    assert [table.horizontalHeaderItem(i).text() for i in range(5)] == [
+    assert [_required_item(table.horizontalHeaderItem(i)).text() for i in range(5)] == [
         "File",
         "File Type",
         "ISO",
         "Make",
         "Model",
     ]
-    assert table.item(0, 0).text() == "first.jpg"
-    assert table.item(0, 2).text() == "100"
-    assert table.item(1, 3).text() == "Nikon"
+    assert _required_item(table.item(0, 0)).text() == "first.jpg"
+    assert _required_item(table.item(0, 2)).text() == "100"
+    assert _required_item(table.item(1, 3)).text() == "Nikon"
     assert table.item(0, 4) is None
-    assert table.item(0, 0).textAlignment() & Qt.AlignmentFlag.AlignHCenter
-    assert table.item(0, 2).textAlignment() & Qt.AlignmentFlag.AlignHCenter
+    assert (
+        _required_item(table.item(0, 0)).textAlignment() & Qt.AlignmentFlag.AlignHCenter
+    )
+    assert (
+        _required_item(table.item(0, 2)).textAlignment() & Qt.AlignmentFlag.AlignHCenter
+    )
     assert table.horizontalHeader().sectionResizeMode(0) == (
         QHeaderView.ResizeMode.Interactive
     )
     assert table.horizontalHeader().sectionsMovable()
     assert table.horizontalHeader().isFirstSectionMovable()
-    assert (
-        table.horizontalHeader().defaultAlignment()
-        & Qt.AlignmentFlag.AlignHCenter
-    )
+    assert table.horizontalHeader().defaultAlignment() & Qt.AlignmentFlag.AlignHCenter
     assert window.column_filter_button.isEnabled()
 
 
@@ -195,7 +202,7 @@ def test_mixed_file_types_get_separate_metadata_groups(
     )
     assert window.metadata_table.rowCount() == 2
     image_headers = [
-        window.metadata_table.horizontalHeaderItem(index).text()
+        _required_item(window.metadata_table.horizontalHeaderItem(index)).text()
         for index in range(window.metadata_table.columnCount())
     ]
     assert image_headers == ["File", "Bit Depth", "Make"]
@@ -205,7 +212,10 @@ def test_mixed_file_types_get_separate_metadata_groups(
     )
     assert window.metadata_table.rowCount() == 1
     assert window.metadata_table.columnCount() == 2
-    assert window.metadata_table.horizontalHeaderItem(1).text() == "Page Count"
+    assert (
+        _required_item(window.metadata_table.horizontalHeaderItem(1)).text()
+        == "Page Count"
+    )
 
 
 def test_column_selection_is_preserved_and_new_tags_are_shown(
@@ -243,11 +253,10 @@ def test_column_selection_is_preserved_and_new_tags_are_shown(
         "EXIF:Make",
         "EXIF:ISO",
     }
-    assert [window.metadata_table.horizontalHeaderItem(i).text() for i in range(3)] == [
-        "File",
-        "Make",
-        "ISO",
-    ]
+    assert [
+        _required_item(window.metadata_table.horizontalHeaderItem(i)).text()
+        for i in range(3)
+    ] == ["File", "Make", "ISO"]
 
 
 def test_column_order_is_preserved_after_filtering(
@@ -274,8 +283,10 @@ def test_column_order_is_preserved_after_filtering(
     header.moveSection(1, 3)
     header.moveSection(0, 3)
     moved_order = [
-        window.metadata_table.horizontalHeaderItem(
-            header.logicalIndex(visual_index)
+        _required_item(
+            window.metadata_table.horizontalHeaderItem(
+                header.logicalIndex(visual_index)
+            )
         ).text()
         for visual_index in range(header.count())
     ]
@@ -286,8 +297,10 @@ def test_column_order_is_preserved_after_filtering(
     group.selected_columns.add("EXIF:Model")
     window._render_metadata_table()
     restored_order = [
-        window.metadata_table.horizontalHeaderItem(
-            window.metadata_table.horizontalHeader().logicalIndex(visual_index)
+        _required_item(
+            window.metadata_table.horizontalHeaderItem(
+                window.metadata_table.horizontalHeader().logicalIndex(visual_index)
+            )
         ).text()
         for visual_index in range(window.metadata_table.columnCount())
     ]
@@ -350,7 +363,9 @@ def test_column_filter_button_applies_accepted_selection(
 
     assert window.metadata_groups["Images"].selected_columns == {"EXIF:Make"}
     assert window.metadata_table.columnCount() == 2
-    assert window.metadata_table.horizontalHeaderItem(1).text() == "Make"
+    assert (
+        _required_item(window.metadata_table.horizontalHeaderItem(1)).text() == "Make"
+    )
 
 
 def test_long_metadata_columns_fit_and_can_be_resized(

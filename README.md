@@ -48,3 +48,11 @@ On headless Linux machines, run Qt tests with the offscreen platform:
 ```shell
 QT_QPA_PLATFORM=offscreen uv run pytest
 ```
+
+## Code quality
+
+```shell
+uv run ruff check .
+uv run ruff format --check .
+uv run pyright
+```

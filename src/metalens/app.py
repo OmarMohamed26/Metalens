@@ -19,9 +19,9 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QStyle,
-    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -32,8 +32,8 @@ from metalens.metadata import (
     MetadataFile,
     format_metadata_value,
     metadata_category,
-    metadata_columns,
     metadata_column_labels,
+    metadata_columns,
     parse_metadata_json,
 )
 
@@ -75,9 +75,7 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Fixed,
         )
         self.category_selector.setEnabled(False)
-        self.category_selector.currentIndexChanged.connect(
-            self._on_category_changed
-        )
+        self.category_selector.currentIndexChanged.connect(self._on_category_changed)
         self.column_filter_button = QPushButton("Choose columns…")
         self.column_filter_button.setEnabled(False)
         self.column_filter_button.clicked.connect(self._show_column_filter)
@@ -90,9 +88,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.hide()
 
         self.metadata_table = QTableWidget()
-        self.metadata_table.setEditTriggers(
-            QTableWidget.EditTrigger.NoEditTriggers
-        )
+        self.metadata_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.metadata_table.setAlternatingRowColors(True)
         self.metadata_table.setSelectionBehavior(
             QTableWidget.SelectionBehavior.SelectRows
@@ -184,17 +180,21 @@ class MainWindow(QMainWindow):
     ) -> None:
         """Display extracted metadata or a useful ExifTool failure message."""
         self._set_extraction_finished()
-        error_text = bytes(self.process.readAllStandardError()).decode(
-            "utf-8",
-            errors="replace",
-        ).strip()
+        error_text = (
+            bytes(self.process.readAllStandardError().data())
+            .decode(
+                "utf-8",
+                errors="replace",
+            )
+            .strip()
+        )
 
         if exit_status != QProcess.ExitStatus.NormalExit or exit_code != 0:
             detail = error_text or f"ExifTool exited with code {exit_code}."
             self.status_label.setText(f"Metadata extraction failed: {detail}")
             return
 
-        output = bytes(self.process.readAllStandardOutput())
+        output = bytes(self.process.readAllStandardOutput().data())
         try:
             records = parse_metadata_json(output)
         except ValueError as error:
@@ -236,10 +236,12 @@ class MainWindow(QMainWindow):
             previous = previous_groups.get(category)
             previous_columns = set(previous.available_columns) if previous else set()
             previous_selection = previous.selected_columns if previous else set()
-            selected_columns = (
-                previous_selection & available_set
-            ) | (available_set - previous_columns)
-            column_order = list(previous.column_order) if previous else [None]
+            selected_columns = (previous_selection & available_set) | (
+                available_set - previous_columns
+            )
+            column_order: list[str | None] = (
+                list(previous.column_order) if previous else [None]
+            )
             for tag in available_columns:
                 if tag not in column_order:
                     column_order.append(tag)
@@ -323,8 +325,7 @@ class MainWindow(QMainWindow):
             self._reset_header_order()
             visible_tags = set(group.available_columns) & group.selected_columns
             displayed_columns = [
-                tag for tag in group.column_order
-                if tag is None or tag in visible_tags
+                tag for tag in group.column_order if tag is None or tag in visible_tags
             ]
             if None not in displayed_columns:
                 displayed_columns.insert(0, None)
@@ -338,21 +339,25 @@ class MainWindow(QMainWindow):
             self.metadata_table.clear()
             self.metadata_table.setRowCount(len(group.records))
             self.metadata_table.setColumnCount(len(displayed_columns))
-            self.metadata_table.setHorizontalHeaderLabels(
-                ["File" if tag is None else labels[tag] for tag in displayed_columns]
-            )
+            header_labels = []
+            for tag in displayed_columns:
+                if tag is None:
+                    header_labels.append("File")
+                else:
+                    header_labels.append(labels[tag])
+            self.metadata_table.setHorizontalHeaderLabels(header_labels)
 
             for row, record in enumerate(group.records):
                 for column_index, tag in enumerate(displayed_columns):
                     if tag is None:
                         item = QTableWidgetItem(Path(record.path).name)
                         item.setToolTip(record.path)
-                    elif tag in record.tags:
+                    else:
+                        if tag not in record.tags:
+                            continue
                         value = format_metadata_value(record.tags[tag])
                         item = QTableWidgetItem(value)
                         item.setToolTip(value)
-                    else:
-                        continue
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     self.metadata_table.setItem(row, column_index, item)
 
@@ -370,12 +375,16 @@ class MainWindow(QMainWindow):
 
     def _remember_column_order(
         self,
-        logical_index: int,
-        old_visual_index: int,
-        new_visual_index: int,
+        _logical_index: int,
+        _old_visual_index: int,
+        _new_visual_index: int,
     ) -> None:
         """Preserve the visible header order when users drag columns."""
         if self._rendering_metadata_table:
+            return
+
+        active_group = self.active_metadata_group
+        if active_group is None:
             return
 
         header = self.metadata_table.horizontalHeader()
@@ -389,12 +398,10 @@ class MainWindow(QMainWindow):
         visible_columns = set(self.displayed_metadata_columns)
         hidden_order = [
             tag
-            for tag in self.metadata_groups[self.active_metadata_group].column_order
+            for tag in self.metadata_groups[active_group].column_order
             if tag not in visible_columns
         ]
-        self.metadata_groups[self.active_metadata_group].column_order = (
-            visible_order + hidden_order
-        )
+        self.metadata_groups[active_group].column_order = visible_order + hidden_order
 
     def _show_column_filter(self) -> None:
         """Let the user choose which available metadata tags to display."""

@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 
-
 HIDDEN_METADATA_NAMES = frozenset(
     {
         "exiftoolversion",
@@ -148,8 +147,7 @@ def _humanize(value: str) -> str:
     words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", words)
     words = words.replace("_", " ").replace("-", " ")
     return " ".join(
-        word if word.isupper() else word[0].upper() + word[1:]
-        for word in words.split()
+        word if word.isupper() else word[0].upper() + word[1:] for word in words.split()
     )
 
 
