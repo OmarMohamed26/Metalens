@@ -1,5 +1,6 @@
 """Tests for the application window and ExifTool setup guidance."""
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHeaderView, QMessageBox, QTabWidget
 from pytestqt.qtbot import QtBot
 
@@ -124,8 +125,14 @@ def test_metadata_table_compares_tags_across_files(
     assert table.item(0, 2).text() == "100"
     assert table.item(1, 3).text() == "Nikon"
     assert table.item(0, 4) is None
+    assert table.item(0, 0).textAlignment() & Qt.AlignmentFlag.AlignHCenter
+    assert table.item(0, 2).textAlignment() & Qt.AlignmentFlag.AlignHCenter
     assert table.horizontalHeader().sectionResizeMode(0) == (
         QHeaderView.ResizeMode.Interactive
+    )
+    assert (
+        table.horizontalHeader().defaultAlignment()
+        & Qt.AlignmentFlag.AlignHCenter
     )
 
 

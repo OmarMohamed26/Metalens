@@ -63,6 +63,7 @@ class MainWindow(QMainWindow):
         )
         header = self.metadata_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
         header.setMinimumSectionSize(100)
         header.setResizeContentsPrecision(-1)
         header.setSectionsMovable(False)
@@ -187,6 +188,7 @@ class MainWindow(QMainWindow):
 
         for row, record in enumerate(records):
             file_item = QTableWidgetItem(Path(record.path).name)
+            file_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             file_item.setToolTip(record.path)
             self.metadata_table.setItem(row, 0, file_item)
 
@@ -194,6 +196,7 @@ class MainWindow(QMainWindow):
                 if tag in record.tags:
                     value = format_metadata_value(record.tags[tag])
                     item = QTableWidgetItem(value)
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     item.setToolTip(value)
                     self.metadata_table.setItem(row, column_index, item)
 
