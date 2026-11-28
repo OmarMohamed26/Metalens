@@ -8,6 +8,8 @@ into separate tables (such as Images, Documents, and Spreadsheets) to avoid
 sparse comparisons. File-type categories and extensions are configured in
 [`file_categories.json`](./src/metalens/file_categories.json); unknown
 extensions are grouped separately.
+Choose more files to append them to the comparison. Select one or more table
+rows and choose **Remove selected** to remove those files.
 Click the **Settings** gear at the bottom of the left activity bar to open the
 settings window. Under **File grouping**, choose broad file-type categories or
 individual extensions. The selected grouping policy is saved between launches.

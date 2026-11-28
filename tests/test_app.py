@@ -1,13 +1,14 @@
 """Tests for the application window and ExifTool setup guidance."""
 
 import pytest
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QProcess, QSettings, Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QHeaderView,
     QMessageBox,
     QTableWidgetItem,
+    QTableWidgetSelectionRange,
     QTabWidget,
 )
 from pytestqt.qtbot import QtBot
@@ -183,6 +184,79 @@ def test_metadata_table_compares_tags_across_files(
     assert table.horizontalHeader().isFirstSectionMovable()
     assert table.horizontalHeader().defaultAlignment() & Qt.AlignmentFlag.AlignHCenter
     assert window.column_filter_button.isEnabled()
+
+
+def test_new_files_append_and_selected_files_can_be_removed(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window._populate_metadata_table(
+        [MetadataFile(path="/photos/one.jpg", tags={"EXIF:Make": "Canon"})]
+    )
+    window._append_metadata_records(
+        [
+            MetadataFile(path="/photos/two.jpg", tags={"EXIF:Model": "EOS"}),
+            MetadataFile(path="/documents/report.pdf", tags={"PDF:Pages": 5}),
+        ]
+    )
+
+    assert len(window.metadata_records) == 3
+    window.category_selector.setCurrentIndex(
+        window.category_selector.findData("Images")
+    )
+    table = window.metadata_table
+    assert table.rowCount() == 2
+    assert not window.remove_selected_button.isEnabled()
+
+    table.setRangeSelected(
+        QTableWidgetSelectionRange(0, 0, 1, table.columnCount() - 1),
+        True,
+    )
+    assert window.remove_selected_button.isEnabled()
+    window.remove_selected_button.click()
+
+    assert [record.path for record in window.metadata_records] == [
+        "/documents/report.pdf"
+    ]
+    assert window.category_selector.count() == 1
+    assert window.active_metadata_group == "Documents"
+    assert window.metadata_table.rowCount() == 1
+
+    window.metadata_table.selectRow(0)
+    window.remove_selected_button.click()
+
+    assert window.metadata_records == []
+    assert window.metadata_groups == {}
+    assert window.category_selector.count() == 0
+    assert window.metadata_table.rowCount() == 0
+    assert not window.remove_selected_button.isEnabled()
+
+
+def test_failed_add_keeps_existing_files_and_restores_controls(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    original = MetadataFile(path="/photos/one.jpg", tags={"EXIF:Make": "Canon"})
+    window._populate_metadata_table([original])
+    window._extraction_running = True
+    window.progress_bar.show()
+    window.category_selector.setEnabled(False)
+    window.column_filter_button.setEnabled(False)
+    window.select_files_button.setEnabled(False)
+
+    window._on_process_finished(1, QProcess.ExitStatus.CrashExit)
+
+    assert window.metadata_records == [original]
+    assert window.metadata_table.rowCount() == 1
+    assert window.category_selector.isEnabled()
+    assert window.select_files_button.isEnabled()
+    assert not window.progress_bar.isVisible()
 
 
 def test_mixed_file_types_get_separate_metadata_groups(

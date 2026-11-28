@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QProcess, QSettings, QSize, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QComboBox,
     QDialog,
@@ -80,11 +81,18 @@ class MainWindow(QMainWindow):
         self.active_metadata_group: str | None = None
         self.displayed_metadata_columns: list[str | None] = []
         self._rendering_metadata_table = False
+        self._extraction_running = False
 
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
         self.select_files_button = QPushButton("Choose files")
         self.select_files_button.clicked.connect(self._choose_files)
+        self.remove_selected_button = QPushButton("Remove selected")
+        self.remove_selected_button.setEnabled(False)
+        self.remove_selected_button.setToolTip(
+            "Remove selected files from the comparison."
+        )
+        self.remove_selected_button.clicked.connect(self._remove_selected_files)
         self.category_selector = QComboBox()
         self.category_selector.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToContents
@@ -112,6 +120,12 @@ class MainWindow(QMainWindow):
         self.metadata_table.setSelectionBehavior(
             QTableWidget.SelectionBehavior.SelectRows
         )
+        self.metadata_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self.metadata_table.itemSelectionChanged.connect(
+            self._update_remove_selected_button
+        )
         header = self.metadata_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -124,6 +138,7 @@ class MainWindow(QMainWindow):
 
         buttons = QHBoxLayout()
         buttons.addWidget(self.select_files_button)
+        buttons.addWidget(self.remove_selected_button)
         buttons.addWidget(QLabel("File group:"))
         buttons.addWidget(self.category_selector)
         buttons.addWidget(self.column_filter_button)
@@ -216,13 +231,9 @@ class MainWindow(QMainWindow):
         if not file_paths:
             return
 
-        self.metadata_records = []
-        self.metadata_table.clear()
-        self.metadata_table.setRowCount(0)
-        self.metadata_table.setColumnCount(0)
-        self.category_selector.blockSignals(True)
-        self.category_selector.clear()
-        self.category_selector.blockSignals(False)
+        self._extraction_running = True
+        self.metadata_table.clearSelection()
+        self.remove_selected_button.setEnabled(False)
         self.category_selector.setEnabled(False)
         self.column_filter_button.setEnabled(False)
         self.select_files_button.setEnabled(False)
@@ -260,7 +271,7 @@ class MainWindow(QMainWindow):
             self.status_label.setText(f"Could not read ExifTool output: {error}")
             return
 
-        self._populate_metadata_table(records)
+        self._append_metadata_records(records)
         self.status_label.setText(
             f"Loaded metadata for {len(records)} files."
             if records
@@ -277,8 +288,18 @@ class MainWindow(QMainWindow):
 
     def _set_extraction_finished(self) -> None:
         """Restore controls after an extraction attempt."""
+        self._extraction_running = False
         self.progress_bar.hide()
         self.select_files_button.setEnabled(bool(self.exiftool_path))
+        self.category_selector.setEnabled(bool(self.metadata_groups))
+        group = self.metadata_groups.get(self.active_metadata_group or "")
+        self.column_filter_button.setEnabled(bool(group and group.available_columns))
+        self._update_remove_selected_button()
+
+    def _append_metadata_records(self, records: list[MetadataFile]) -> None:
+        """Append new extraction results to files already in the comparison."""
+        if records:
+            self._populate_metadata_table([*self.metadata_records, *records])
 
     def _populate_metadata_table(self, records: list[MetadataFile]) -> None:
         """Group files according to the selected policy and prepare their tables."""
@@ -342,6 +363,43 @@ class MainWindow(QMainWindow):
         else:
             self.column_filter_button.setEnabled(False)
             self._render_metadata_table()
+        self._update_remove_selected_button()
+
+    def _update_remove_selected_button(self) -> None:
+        """Enable removal only when rows are selected and extraction is idle."""
+        selected_rows = self.metadata_table.selectionModel().selectedRows()
+        self.remove_selected_button.setEnabled(
+            not self._extraction_running and bool(selected_rows)
+        )
+
+    def _remove_selected_files(self) -> None:
+        """Remove selected rows from the active group and update all tables."""
+        if self._extraction_running or self.active_metadata_group is None:
+            return
+
+        group = self.metadata_groups.get(self.active_metadata_group)
+        if group is None:
+            return
+
+        selected_rows = self.metadata_table.selectionModel().selectedRows()
+        selected_records = {
+            id(group.records[index.row()])
+            for index in selected_rows
+            if 0 <= index.row() < len(group.records)
+        }
+        if not selected_records:
+            return
+
+        remaining_records = [
+            record
+            for record in self.metadata_records
+            if id(record) not in selected_records
+        ]
+        removed_count = len(self.metadata_records) - len(remaining_records)
+        self._populate_metadata_table(remaining_records)
+        self.status_label.setText(
+            f"Removed {removed_count} file(s) from the comparison."
+        )
 
     def _open_settings(self) -> None:
         """Show settings and apply the grouping policy when accepted."""
@@ -393,6 +451,11 @@ class MainWindow(QMainWindow):
         """Render the current files using the selected metadata columns."""
         group = self.metadata_groups.get(self.active_metadata_group or "")
         if group is None:
+            self.metadata_table.clear()
+            self.metadata_table.setRowCount(0)
+            self.metadata_table.setColumnCount(0)
+            self.displayed_metadata_columns = []
+            self._update_remove_selected_button()
             return
 
         self._rendering_metadata_table = True
