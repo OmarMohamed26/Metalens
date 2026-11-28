@@ -1,6 +1,6 @@
 """Tests for the application window and ExifTool setup guidance."""
 
-from PySide6.QtWidgets import QHeaderView, QMessageBox
+from PySide6.QtWidgets import QHeaderView, QMessageBox, QTabWidget
 from pytestqt.qtbot import QtBot
 
 from metalens import app
@@ -39,7 +39,9 @@ def test_main_window_shows_install_help_when_exiftool_is_missing(
     assert window.windowTitle() == "Metalens"
     assert "not found" in window.status_label.text()
     assert not window.installation_button.isHidden()
-    assert window.tabs.tabText(0) == "View & Compare"
+    assert window.tabs.tabPosition() == QTabWidget.TabPosition.West
+    assert window.tabs.tabText(0) == ""
+    assert window.tabs.tabToolTip(0) == "View & Compare"
 
 
 def test_install_help_button_displays_platform_guidance(
@@ -113,15 +115,15 @@ def test_metadata_table_compares_tags_across_files(
     assert table.columnCount() == 5
     assert [table.horizontalHeaderItem(i).text() for i in range(5)] == [
         "File",
-        "EXIF:ISO",
-        "EXIF:Make",
-        "EXIF:Model",
-        "File:FileType",
+        "File Type",
+        "ISO",
+        "Make",
+        "Model",
     ]
     assert table.item(0, 0).text() == "first.jpg"
-    assert table.item(0, 1).text() == "100"
-    assert table.item(1, 2).text() == "Nikon"
-    assert table.item(0, 3) is None
+    assert table.item(0, 2).text() == "100"
+    assert table.item(1, 3).text() == "Nikon"
+    assert table.item(0, 4) is None
     assert table.horizontalHeader().sectionResizeMode(0) == (
         QHeaderView.ResizeMode.ResizeToContents
     )

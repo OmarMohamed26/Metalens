@@ -3,7 +3,7 @@
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QProcess
+from PySide6.QtCore import QProcess, QSize, Qt
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QStyle,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -26,6 +27,7 @@ from metalens.metadata import (
     MetadataFile,
     format_metadata_value,
     metadata_columns,
+    metadata_column_labels,
     parse_metadata_json,
 )
 
@@ -81,7 +83,15 @@ class MainWindow(QMainWindow):
         compare_tab.setLayout(layout)
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
-        self.tabs.addTab(compare_tab, "View & Compare")
+        self.tabs.setTabPosition(QTabWidget.TabPosition.West)
+        self.tabs.setIconSize(QSize(20, 20))
+        self.tabs.addTab(
+            compare_tab,
+            self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView),
+            "",
+        )
+        self.tabs.setTabToolTip(0, "View & Compare")
+        self.tabs.setTabWhatsThis(0, "Select files and compare their metadata.")
         self.setCentralWidget(self.tabs)
 
         self.process = QProcess(self)
@@ -167,10 +177,13 @@ class MainWindow(QMainWindow):
     def _populate_metadata_table(self, records: list[MetadataFile]) -> None:
         """Render one file per row and one metadata tag per column."""
         columns = metadata_columns(records)
+        labels = metadata_column_labels(columns)
         self.metadata_table.clear()
         self.metadata_table.setRowCount(len(records))
         self.metadata_table.setColumnCount(len(columns) + 1)
-        self.metadata_table.setHorizontalHeaderLabels(["File", *columns])
+        self.metadata_table.setHorizontalHeaderLabels(
+            ["File", *(labels[tag] for tag in columns)]
+        )
 
         for row, record in enumerate(records):
             file_item = QTableWidgetItem(Path(record.path).name)

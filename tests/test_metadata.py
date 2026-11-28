@@ -6,6 +6,7 @@ from metalens.metadata import (
     MetadataFile,
     format_metadata_value,
     metadata_columns,
+    metadata_column_labels,
     parse_metadata_json,
 )
 
@@ -45,7 +46,32 @@ def test_metadata_columns_hide_version_and_system_file_details() -> None:
         },
     )
 
-    assert metadata_columns([record]) == ["EXIF:Make", "File:FileType"]
+    assert metadata_columns([record]) == ["File:FileType", "EXIF:Make"]
+
+
+def test_humanizes_tag_names_and_only_keeps_namespace_for_collisions() -> None:
+    tags = [
+        "Composite:ImageSize",
+        "EXIF:DateTimeOriginal",
+        "XMP:DateTimeOriginal",
+        "EXIF:GPSLatitude",
+    ]
+
+    assert metadata_column_labels(tags) == {
+        "Composite:ImageSize": "Image Size",
+        "EXIF:DateTimeOriginal": "Date Time Original (EXIF)",
+        "XMP:DateTimeOriginal": "Date Time Original (XMP)",
+        "EXIF:GPSLatitude": "GPS Latitude",
+    }
+
+
+def test_exif_ifd_group_is_not_shown() -> None:
+    record = MetadataFile(
+        path="one.jpg",
+        tags={"ExifIFD:ExposureTime": "1/100", "EXIF:Make": "Canon"},
+    )
+
+    assert metadata_columns([record]) == ["EXIF:Make"]
 
 
 def test_rejects_invalid_exiftool_json() -> None:

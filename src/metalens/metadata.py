@@ -1,17 +1,19 @@
 """Parse ExifTool JSON output for display in the comparison table."""
 
 import json
+import re
 from dataclasses import dataclass
 
 
 HIDDEN_METADATA_NAMES = frozenset(
     {
-        "ExifToolVersion",
-        "FileName",
-        "FilePermissions",
-        "FileTypeExtension",
+        "exiftoolversion",
+        "filename",
+        "filepermissions",
+        "filetypeextension",
     }
 )
+HIDDEN_METADATA_GROUPS = frozenset({"exififd"})
 
 
 @dataclass(frozen=True)
@@ -49,13 +51,52 @@ def parse_metadata_json(output: bytes) -> list[MetadataFile]:
 
 def metadata_columns(records: list[MetadataFile]) -> list[str]:
     """Return visible metadata tags shared across the selected files."""
-    return sorted(
-        {
-            tag
-            for record in records
-            for tag in record.tags
-            if tag.rsplit(":", maxsplit=1)[-1] not in HIDDEN_METADATA_NAMES
-        }
+    tags = {
+        tag
+        for record in records
+        for tag in record.tags
+        if _is_visible_metadata_tag(tag)
+    }
+    labels = metadata_column_labels(list(tags))
+    return sorted(tags, key=lambda tag: (labels[tag].casefold(), tag.casefold()))
+
+
+def metadata_column_labels(tags: list[str]) -> dict[str, str]:
+    """Make tag labels human-readable and disambiguate duplicate names."""
+    names = {tag: _humanize(_tag_name(tag)) for tag in tags}
+    name_counts: dict[str, int] = {}
+    for name in names.values():
+        name_counts[name.casefold()] = name_counts.get(name.casefold(), 0) + 1
+
+    labels: dict[str, str] = {}
+    for tag, name in names.items():
+        if name_counts[name.casefold()] > 1:
+            group = tag.partition(":")[0]
+            labels[tag] = f"{name} ({_humanize(group)})"
+        else:
+            labels[tag] = name
+    return labels
+
+
+def _is_visible_metadata_tag(tag: str) -> bool:
+    group, separator, name = tag.partition(":")
+    if separator and group.casefold() in HIDDEN_METADATA_GROUPS:
+        return False
+    return _tag_name(tag).casefold() not in HIDDEN_METADATA_NAMES
+
+
+def _tag_name(tag: str) -> str:
+    return tag.rsplit(":", maxsplit=1)[-1]
+
+
+def _humanize(value: str) -> str:
+    """Split common camel-case and acronym boundaries into readable words."""
+    words = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", value)
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", words)
+    words = words.replace("_", " ").replace("-", " ")
+    return " ".join(
+        word if word.isupper() else word[0].upper() + word[1:]
+        for word in words.split()
     )
 
 
