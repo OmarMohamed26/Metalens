@@ -5,6 +5,7 @@ from pytestqt.qtbot import QtBot
 
 from metalens import app
 from metalens.exiftool import find_exiftool, installation_instructions
+from metalens.metadata import MetadataFile
 
 
 def test_finds_exiftool_on_path(monkeypatch) -> None:
@@ -35,7 +36,7 @@ def test_main_window_shows_install_help_when_exiftool_is_missing(
     window = app.MainWindow()
     qtbot.addWidget(window)
 
-    assert window.windowTitle() == "Metalens"
+    assert window.windowTitle() == "Metalens - Metadata comparison"
     assert "not found" in window.status_label.text()
     assert not window.installation_button.isHidden()
 
@@ -75,3 +76,39 @@ def test_main_window_shows_detected_exiftool_path(
 
     assert "/usr/bin/exiftool" in window.status_label.text()
     assert window.installation_button.isHidden()
+
+
+def test_metadata_table_compares_tags_across_files(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+
+    window._populate_metadata_table(
+        [
+            MetadataFile(
+                path="/photos/first.jpg",
+                tags={"EXIF:Make": "Canon", "EXIF:ISO": 100},
+            ),
+            MetadataFile(
+                path="/photos/second.jpg",
+                tags={"EXIF:Make": "Nikon", "EXIF:Model": "D750"},
+            ),
+        ]
+    )
+    table = window.metadata_table
+
+    assert table.rowCount() == 2
+    assert table.columnCount() == 4
+    assert [table.horizontalHeaderItem(i).text() for i in range(4)] == [
+        "File",
+        "EXIF:ISO",
+        "EXIF:Make",
+        "EXIF:Model",
+    ]
+    assert table.item(0, 0).text() == "first.jpg"
+    assert table.item(0, 1).text() == "100"
+    assert table.item(1, 2).text() == "Nikon"
+    assert table.item(0, 3) is None

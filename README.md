@@ -2,8 +2,8 @@
 
 A cross-platform desktop interface for inspecting image metadata with ExifTool.
 The application currently checks for ExifTool when it starts and provides
-operating-system-specific installation guidance if it is missing. Metadata
-extraction will be added in a later step.
+operating-system-specific installation guidance if it is missing. Choose
+multiple files to view and compare their metadata in a shared table.
 
 ## Requirements
 

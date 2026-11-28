@@ -1,0 +1,48 @@
+"""Tests for parsing and formatting ExifTool metadata."""
+
+import pytest
+
+from metalens.metadata import (
+    MetadataFile,
+    format_metadata_value,
+    metadata_columns,
+    parse_metadata_json,
+)
+
+
+def test_parses_file_records_and_metadata_tags() -> None:
+    records = parse_metadata_json(
+        b'[{"SourceFile":"/photos/one.jpg","EXIF:Make":"Canon","EXIF:ISO":100}]'
+    )
+
+    assert records == [
+        MetadataFile(
+            path="/photos/one.jpg",
+            tags={"EXIF:Make": "Canon", "EXIF:ISO": 100},
+        )
+    ]
+
+
+def test_metadata_columns_are_union_of_all_file_tags() -> None:
+    records = [
+        MetadataFile(path="one.jpg", tags={"EXIF:Make": "Canon"}),
+        MetadataFile(path="two.jpg", tags={"EXIF:Model": "D750"}),
+    ]
+
+    assert metadata_columns(records) == ["EXIF:Make", "EXIF:Model"]
+
+
+def test_rejects_invalid_exiftool_json() -> None:
+    with pytest.raises(ValueError, match="invalid JSON"):
+        parse_metadata_json(b"not json")
+
+
+def test_rejects_entries_without_a_source_file() -> None:
+    with pytest.raises(ValueError, match="no source file path"):
+        parse_metadata_json(b'[{"EXIF:Make":"Canon"}]')
+
+
+def test_formats_metadata_values_for_table_cells() -> None:
+    assert format_metadata_value(None) == ""
+    assert format_metadata_value("Canon") == "Canon"
+    assert format_metadata_value(["red", "green"]) == '["red", "green"]'
