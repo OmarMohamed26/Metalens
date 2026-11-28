@@ -2,6 +2,8 @@
 
 import pytest
 from PySide6.QtCore import QProcess, QSettings, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPdfWriter
+from PySide6.QtPdfWidgets import QPdfView
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -184,6 +186,96 @@ def test_metadata_table_compares_tags_across_files(
     assert table.horizontalHeader().isFirstSectionMovable()
     assert table.horizontalHeader().defaultAlignment() & Qt.AlignmentFlag.AlignHCenter
     assert window.column_filter_button.isEnabled()
+
+
+def test_selecting_a_table_row_displays_its_image_preview(
+    qtbot: QtBot,
+    monkeypatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    image_path = tmp_path / "selected.png"
+    image = QImage(32, 24, QImage.Format.Format_RGB32)
+    image.fill(QColor("blue"))
+    assert image.save(str(image_path))
+
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.wait(20)
+    window._populate_metadata_table(
+        [MetadataFile(path=str(image_path), tags={"PNG:ColorType": "RGB"})]
+    )
+    assert window.preview_container.isHidden()
+    assert window.comparison_splitter.orientation() == Qt.Orientation.Horizontal
+    splitter_height = window.comparison_splitter.height()
+
+    window.metadata_table.selectRow(0)
+
+    assert window.preview_widget.current_path == str(image_path)
+    assert window.preview_widget.preview_type == "image"
+    assert not window.preview_container.isHidden()
+    assert window.preview_container.height() == splitter_height
+
+    original_pixmap = window.preview_widget._source_pixmap
+    window.metadata_table.setCurrentCell(0, 1)
+
+    assert window.preview_widget._source_pixmap is original_pixmap
+
+
+def test_preview_pane_can_be_expanded_beyond_default_width(
+    qtbot: QtBot,
+    monkeypatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    image_path = tmp_path / "selected.png"
+    image = QImage(32, 24, QImage.Format.Format_RGB32)
+    image.fill(QColor("blue"))
+    assert image.save(str(image_path))
+
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window.resize(1500, 650)
+    window.show()
+    qtbot.wait(20)
+    window._populate_metadata_table(
+        [MetadataFile(path=str(image_path), tags={"PNG:ColorType": "RGB"})]
+    )
+    window.metadata_table.selectRow(0)
+    qtbot.wait(20)
+
+    window.comparison_splitter.setSizes([300, 900])
+    qtbot.wait(20)
+
+    assert window.preview_container.width() > 420
+
+
+def test_pdf_preview_pane_keeps_stable_geometry(
+    qtbot: QtBot,
+    monkeypatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    pdf_path = tmp_path / "selected.pdf"
+    writer = QPdfWriter(str(pdf_path))
+    painter = QPainter(writer)
+    painter.drawText(100, 100, "Preview")
+    painter.end()
+
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window.resize(1100, 650)
+    window.show()
+    qtbot.wait(20)
+    window._populate_metadata_table(
+        [MetadataFile(path=str(pdf_path), tags={"PDF:Pages": 1})]
+    )
+    window.metadata_table.selectRow(0)
+
+    assert window.preview_widget.preview_type == "pdf"
+    assert window.preview_widget.pdf_view.pageMode() == (QPdfView.PageMode.MultiPage)
+    assert window.preview_container.height() == window.comparison_splitter.height()
 
 
 def test_new_files_append_and_selected_files_can_be_removed(

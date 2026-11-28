@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QSplitter,
     QStyle,
     QTableWidget,
     QTableWidgetItem,
@@ -40,6 +41,7 @@ from metalens.metadata import (
     metadata_group,
     parse_metadata_json,
 )
+from metalens.preview import FilePreviewWidget
 from metalens.settings_dialog import SettingsDialog
 
 
@@ -123,9 +125,11 @@ class MainWindow(QMainWindow):
         self.metadata_table.setSelectionMode(
             QAbstractItemView.SelectionMode.ExtendedSelection
         )
+        self.preview_widget = FilePreviewWidget()
         self.metadata_table.itemSelectionChanged.connect(
-            self._update_remove_selected_button
+            self._on_table_selection_changed
         )
+        self.metadata_table.currentCellChanged.connect(self._on_current_cell_changed)
         header = self.metadata_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -135,6 +139,19 @@ class MainWindow(QMainWindow):
         header.setFirstSectionMovable(True)
         header.sectionMoved.connect(self._remember_column_order)
         self.metadata_table.verticalHeader().hide()
+
+        self.preview_container = QWidget()
+        preview_layout = QVBoxLayout(self.preview_container)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
+        preview_layout.addWidget(self.preview_widget)
+        self.preview_container.hide()
+
+        self.comparison_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.comparison_splitter.addWidget(self.metadata_table)
+        self.comparison_splitter.addWidget(self.preview_container)
+        self.comparison_splitter.setStretchFactor(0, 4)
+        self.comparison_splitter.setStretchFactor(1, 1)
+        self.comparison_splitter.setSizes([780, 260])
 
         buttons = QHBoxLayout()
         buttons.addWidget(self.select_files_button)
@@ -149,7 +166,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.status_label)
         layout.addLayout(buttons)
         layout.addWidget(self.progress_bar)
-        layout.addWidget(self.metadata_table)
+        layout.addWidget(self.comparison_splitter, 1)
 
         compare_tab = QWidget()
         compare_tab.setLayout(layout)
@@ -372,6 +389,50 @@ class MainWindow(QMainWindow):
             not self._extraction_running and bool(selected_rows)
         )
 
+    def _on_table_selection_changed(self) -> None:
+        """Refresh row actions and preview when table selection changes."""
+        self._update_remove_selected_button()
+        self._update_file_preview()
+
+    def _on_current_cell_changed(
+        self,
+        _current_row: int,
+        _current_column: int,
+        _previous_row: int,
+        _previous_column: int,
+    ) -> None:
+        """Refresh the preview when the current table row changes."""
+        self._update_file_preview()
+
+    def _update_file_preview(self) -> None:
+        """Show the current selected row in the preview panel."""
+        if self.active_metadata_group is None:
+            self.preview_widget.clear_preview()
+            return
+
+        group = self.metadata_groups.get(self.active_metadata_group)
+        selected_rows = self.metadata_table.selectionModel().selectedRows()
+        if group is None or not selected_rows:
+            self.preview_widget.clear_preview()
+            self.preview_container.hide()
+            return
+
+        row = self.metadata_table.currentRow()
+        if row not in {index.row() for index in selected_rows}:
+            row = selected_rows[0].row()
+        if 0 <= row < len(group.records):
+            self.preview_widget.show_file(group.records[row].path)
+            if self.preview_container.isHidden():
+                self.preview_container.show()
+                total_width = self.comparison_splitter.width()
+                preview_width = min(360, max(240, total_width // 4))
+                self.comparison_splitter.setSizes(
+                    [max(1, total_width - preview_width), preview_width]
+                )
+        else:
+            self.preview_widget.clear_preview()
+            self.preview_container.hide()
+
     def _remove_selected_files(self) -> None:
         """Remove selected rows from the active group and update all tables."""
         if self._extraction_running or self.active_metadata_group is None:
@@ -451,6 +512,8 @@ class MainWindow(QMainWindow):
         """Render the current files using the selected metadata columns."""
         group = self.metadata_groups.get(self.active_metadata_group or "")
         if group is None:
+            self.preview_widget.clear_preview()
+            self.preview_container.hide()
             self.metadata_table.clear()
             self.metadata_table.setRowCount(0)
             self.metadata_table.setColumnCount(0)
@@ -460,6 +523,8 @@ class MainWindow(QMainWindow):
 
         self._rendering_metadata_table = True
         try:
+            self.preview_widget.clear_preview()
+            self.preview_container.hide()
             self._reset_header_order()
             visible_tags = set(group.available_columns) & group.selected_columns
             displayed_columns = [

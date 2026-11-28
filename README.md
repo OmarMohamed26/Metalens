@@ -10,6 +10,13 @@ sparse comparisons. File-type categories and extensions are configured in
 extensions are grouped separately.
 Choose more files to append them to the comparison. Select one or more table
 rows and choose **Remove selected** to remove those files.
+Selecting a row opens a resizable preview pane to the right of the table for supported
+images, video, and PDFs; drag the divider to adjust its width, and clearing the
+selection hides the pane. Video previews show the first frame before playback and
+include click-to-seek and draggable timelines, elapsed and total time, 10-second skip
+controls, and adjustable playback speed.
+Unsupported formats, including PowerPoint files, show an explanatory message
+while their metadata remains available.
 Click the **Settings** gear at the bottom of the left activity bar to open the
 settings window. Under **File grouping**, choose broad file-type categories or
 individual extensions. The selected grouping policy is saved between launches.
