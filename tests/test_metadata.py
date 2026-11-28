@@ -5,6 +5,7 @@ import pytest
 from metalens.metadata import (
     MetadataFile,
     format_metadata_value,
+    metadata_category,
     metadata_columns,
     metadata_column_labels,
     parse_metadata_json,
@@ -22,6 +23,15 @@ def test_parses_file_records_and_metadata_tags() -> None:
             tags={"EXIF:Make": "Canon", "EXIF:ISO": 100},
         )
     ]
+
+
+def test_file_categories_group_known_formats_and_fallback_by_extension() -> None:
+    assert metadata_category("/photos/portrait.JPG") == "Images"
+    assert metadata_category("/documents/report.pdf") == "Documents"
+    assert metadata_category("/slides/lecture.pptx") == "Presentations"
+    assert metadata_category("/sheets/budget.xlsx") == "Spreadsheets"
+    assert metadata_category("/misc/data.custom") == "Other (.custom)"
+    assert metadata_category("/misc/README") == "Other (no extension)"
 
 
 def test_metadata_columns_are_union_of_all_file_tags() -> None:

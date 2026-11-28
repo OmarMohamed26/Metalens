@@ -1,7 +1,13 @@
 """Tests for the application window and ExifTool setup guidance."""
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog, QHeaderView, QMessageBox, QTabWidget
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QHeaderView,
+    QMessageBox,
+    QTabWidget,
+)
 from pytestqt.qtbot import QtBot
 
 from metalens import app
@@ -132,11 +138,74 @@ def test_metadata_table_compares_tags_across_files(
     assert table.horizontalHeader().sectionResizeMode(0) == (
         QHeaderView.ResizeMode.Interactive
     )
+    assert table.horizontalHeader().sectionsMovable()
+    assert table.horizontalHeader().isFirstSectionMovable()
     assert (
         table.horizontalHeader().defaultAlignment()
         & Qt.AlignmentFlag.AlignHCenter
     )
     assert window.column_filter_button.isEnabled()
+
+
+def test_mixed_file_types_get_separate_metadata_groups(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window._populate_metadata_table(
+        [
+            MetadataFile(
+                path="/photos/one.jpg",
+                tags={"EXIF:Make": "Canon"},
+            ),
+            MetadataFile(
+                path="/photos/two.png",
+                tags={"PNG:BitDepth": 8},
+            ),
+            MetadataFile(
+                path="/documents/report.pdf",
+                tags={"PDF:PageCount": 4},
+            ),
+            MetadataFile(
+                path="/sheets/data.xlsx",
+                tags={"XLSX:SheetNames": ["Data"]},
+            ),
+            MetadataFile(
+                path="/misc/sample.custom",
+                tags={"XMP:Title": "Sample"},
+            ),
+        ]
+    )
+
+    categories = [
+        window.category_selector.itemData(index)
+        for index in range(window.category_selector.count())
+    ]
+    assert categories == [
+        "Documents",
+        "Images",
+        "Other (.custom)",
+        "Spreadsheets",
+    ]
+
+    window.category_selector.setCurrentIndex(
+        window.category_selector.findData("Images")
+    )
+    assert window.metadata_table.rowCount() == 2
+    image_headers = [
+        window.metadata_table.horizontalHeaderItem(index).text()
+        for index in range(window.metadata_table.columnCount())
+    ]
+    assert image_headers == ["File", "Bit Depth", "Make"]
+
+    window.category_selector.setCurrentIndex(
+        window.category_selector.findData("Documents")
+    )
+    assert window.metadata_table.rowCount() == 1
+    assert window.metadata_table.columnCount() == 2
+    assert window.metadata_table.horizontalHeaderItem(1).text() == "Page Count"
 
 
 def test_column_selection_is_preserved_and_new_tags_are_shown(
@@ -154,7 +223,7 @@ def test_column_selection_is_preserved_and_new_tags_are_shown(
             )
         ]
     )
-    window.selected_metadata_columns.remove("EXIF:Model")
+    window.metadata_groups["Images"].selected_columns.remove("EXIF:Model")
     window._render_metadata_table()
 
     window._populate_metadata_table(
@@ -170,7 +239,10 @@ def test_column_selection_is_preserved_and_new_tags_are_shown(
         ]
     )
 
-    assert window.selected_metadata_columns == {"EXIF:Make", "EXIF:ISO"}
+    assert window.metadata_groups["Images"].selected_columns == {
+        "EXIF:Make",
+        "EXIF:ISO",
+    }
     assert [window.metadata_table.horizontalHeaderItem(i).text() for i in range(3)] == [
         "File",
         "Make",
@@ -200,6 +272,7 @@ def test_column_order_is_preserved_after_filtering(
     header = window.metadata_table.horizontalHeader()
     assert header.sectionsMovable()
     header.moveSection(1, 3)
+    header.moveSection(0, 3)
     moved_order = [
         window.metadata_table.horizontalHeaderItem(
             header.logicalIndex(visual_index)
@@ -207,9 +280,10 @@ def test_column_order_is_preserved_after_filtering(
         for visual_index in range(header.count())
     ]
 
-    window.selected_metadata_columns.remove("EXIF:Model")
+    group = window.metadata_groups["Images"]
+    group.selected_columns.remove("EXIF:Model")
     window._render_metadata_table()
-    window.selected_metadata_columns.add("EXIF:Model")
+    group.selected_columns.add("EXIF:Model")
     window._render_metadata_table()
     restored_order = [
         window.metadata_table.horizontalHeaderItem(
@@ -219,6 +293,33 @@ def test_column_order_is_preserved_after_filtering(
     ]
 
     assert restored_order == moved_order
+
+
+def test_category_selector_sizes_to_its_category_labels(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window._populate_metadata_table(
+        [
+            MetadataFile(
+                path="/slides/lecture.pptx",
+                tags={"PPTX:SlideCount": 12},
+            )
+        ]
+    )
+
+    assert window.category_selector.sizeAdjustPolicy() == (
+        QComboBox.SizeAdjustPolicy.AdjustToContents
+    )
+    assert window.category_selector.currentText() == "Presentations (1)"
+    label_width = window.category_selector.fontMetrics().horizontalAdvance(
+        window.category_selector.currentText()
+    )
+    assert window.category_selector.minimumWidth() >= label_width
+    assert window.category_selector.view().minimumWidth() >= label_width
 
 
 def test_column_filter_button_applies_accepted_selection(
@@ -247,7 +348,7 @@ def test_column_filter_button_applies_accepted_selection(
     monkeypatch.setattr(ColumnFilterDialog, "exec", accept_make_only)
     window.column_filter_button.click()
 
-    assert window.selected_metadata_columns == {"EXIF:Make"}
+    assert window.metadata_groups["Images"].selected_columns == {"EXIF:Make"}
     assert window.metadata_table.columnCount() == 2
     assert window.metadata_table.horizontalHeaderItem(1).text() == "Make"
 

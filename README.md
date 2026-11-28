@@ -3,12 +3,17 @@
 A cross-platform desktop interface for inspecting image metadata with ExifTool.
 The application currently checks for ExifTool when it starts and provides
 operating-system-specific installation guidance if it is missing. Choose
-multiple files to view and compare their metadata in a shared table.
-The table automatically includes metadata tags across the selected files while
-hiding the duplicate filename, ExifTool version, file permissions, and
-extension-derived file type. Use **Choose columns** to search and select the
-metadata fields displayed in the table; new fields are selected by default.
-Drag any table header to reorder columns.
+multiple files to view and compare their metadata. Related formats are grouped
+into separate tables (such as Images, Documents, and Spreadsheets) to avoid
+sparse comparisons. File-type categories and extensions are configured in
+[`file_categories.json`](./src/metalens/file_categories.json); unknown
+extensions are grouped separately.
+
+Each table automatically includes its available metadata tags while hiding the
+duplicate filename, ExifTool version, file permissions, and extension-derived
+file type. Use **Choose columns** to search and select the metadata fields
+displayed in the table; new fields are selected by default. Drag any table
+header to reorder columns.
 
 ## Requirements
 

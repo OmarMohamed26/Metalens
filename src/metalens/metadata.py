@@ -3,6 +3,8 @@
 import json
 import re
 from dataclasses import dataclass
+from importlib.resources import files
+from pathlib import Path
 
 
 HIDDEN_METADATA_NAMES = frozenset(
@@ -22,6 +24,57 @@ class MetadataFile:
 
     path: str
     tags: dict[str, object]
+
+
+def metadata_category(path: str) -> str:
+    """Return a broad format category or an extension-specific fallback."""
+    extension = Path(path).suffix.casefold()
+    for category, extensions in FILE_TYPE_CATEGORIES.items():
+        if extension in extensions:
+            return category
+    return f"Other ({extension})" if extension else "Other (no extension)"
+
+
+def _load_file_type_categories() -> dict[str, frozenset[str]]:
+    """Load extension categories from the packaged JSON resource."""
+    try:
+        category_data = json.loads(
+            files("metalens")
+            .joinpath("file_categories.json")
+            .read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("Could not load file type categories.") from error
+
+    if not isinstance(category_data, dict):
+        raise RuntimeError("File type categories must be a JSON object.")
+
+    categories: dict[str, frozenset[str]] = {}
+    seen_extensions: set[str] = set()
+    for category, extensions in category_data.items():
+        if (
+            not isinstance(category, str)
+            or not category.strip()
+            or not isinstance(extensions, list)
+            or not all(
+                isinstance(extension, str) and extension.startswith(".")
+                for extension in extensions
+            )
+        ):
+            raise RuntimeError("File type category data has an invalid format.")
+
+        normalized_extensions = frozenset(
+            extension.casefold() for extension in extensions
+        )
+        if seen_extensions & normalized_extensions:
+            raise RuntimeError("A file extension appears in multiple categories.")
+        seen_extensions.update(normalized_extensions)
+        categories[category] = normalized_extensions
+
+    return categories
+
+
+FILE_TYPE_CATEGORIES = _load_file_type_categories()
 
 
 def parse_metadata_json(output: bytes) -> list[MetadataFile]:

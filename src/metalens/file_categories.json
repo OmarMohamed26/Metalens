@@ -1,0 +1,76 @@
+{
+  "Images": [
+    ".arw",
+    ".avif",
+    ".bmp",
+    ".cr2",
+    ".cr3",
+    ".dng",
+    ".gif",
+    ".heic",
+    ".heif",
+    ".jpeg",
+    ".jpg",
+    ".nef",
+    ".orf",
+    ".png",
+    ".psd",
+    ".raf",
+    ".rw2",
+    ".tif",
+    ".tiff",
+    ".webp"
+  ],
+  "Documents": [
+    ".doc",
+    ".docx",
+    ".epub",
+    ".html",
+    ".odt",
+    ".pdf",
+    ".rtf",
+    ".txt"
+  ],
+  "Spreadsheets": [
+    ".csv",
+    ".ods",
+    ".tsv",
+    ".xls",
+    ".xlsm",
+    ".xlsx"
+  ],
+  "Presentations": [
+    ".odp",
+    ".ppt",
+    ".pptm",
+    ".pptx"
+  ],
+  "Audio": [
+    ".aac",
+    ".flac",
+    ".m4a",
+    ".mp3",
+    ".ogg",
+    ".wav",
+    ".wma"
+  ],
+  "Video": [
+    ".avi",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".webm",
+    ".wmv"
+  ],
+  "Archives": [
+    ".7z",
+    ".bz2",
+    ".gz",
+    ".rar",
+    ".tar",
+    ".xz",
+    ".zip"
+  ]
+}

@@ -1,11 +1,13 @@
 """Application entry point and metadata comparison window."""
 
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QSize, Qt
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -15,6 +17,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QStyle,
     QTabWidget,
     QTableWidget,
@@ -28,10 +31,21 @@ from metalens.exiftool import find_exiftool, installation_instructions
 from metalens.metadata import (
     MetadataFile,
     format_metadata_value,
+    metadata_category,
     metadata_columns,
     metadata_column_labels,
     parse_metadata_json,
 )
+
+
+@dataclass
+class MetadataGroup:
+    """Files and table preferences for one related file-type category."""
+
+    records: list[MetadataFile]
+    available_columns: list[str]
+    selected_columns: set[str]
+    column_order: list[str | None]
 
 
 class MainWindow(QMainWindow):
@@ -43,10 +57,8 @@ class MainWindow(QMainWindow):
         self.resize(1100, 650)
 
         self.exiftool_path = find_exiftool()
-        self.metadata_records: list[MetadataFile] = []
-        self.available_metadata_columns: list[str] = []
-        self.selected_metadata_columns: set[str] = set()
-        self.metadata_column_order: list[str | None] = [None]
+        self.metadata_groups: dict[str, MetadataGroup] = {}
+        self.active_metadata_group: str | None = None
         self.displayed_metadata_columns: list[str | None] = []
         self._rendering_metadata_table = False
 
@@ -54,6 +66,18 @@ class MainWindow(QMainWindow):
         self.status_label.setWordWrap(True)
         self.select_files_button = QPushButton("Choose files")
         self.select_files_button.clicked.connect(self._choose_files)
+        self.category_selector = QComboBox()
+        self.category_selector.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        self.category_selector.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+        self.category_selector.setEnabled(False)
+        self.category_selector.currentIndexChanged.connect(
+            self._on_category_changed
+        )
         self.column_filter_button = QPushButton("Choose columns…")
         self.column_filter_button.setEnabled(False)
         self.column_filter_button.clicked.connect(self._show_column_filter)
@@ -79,11 +103,14 @@ class MainWindow(QMainWindow):
         header.setMinimumSectionSize(100)
         header.setResizeContentsPrecision(-1)
         header.setSectionsMovable(True)
+        header.setFirstSectionMovable(True)
         header.sectionMoved.connect(self._remember_column_order)
         self.metadata_table.verticalHeader().hide()
 
         buttons = QHBoxLayout()
         buttons.addWidget(self.select_files_button)
+        buttons.addWidget(QLabel("File group:"))
+        buttons.addWidget(self.category_selector)
         buttons.addWidget(self.column_filter_button)
         buttons.addWidget(self.installation_button)
         buttons.addStretch()
@@ -138,7 +165,10 @@ class MainWindow(QMainWindow):
         self.metadata_table.clear()
         self.metadata_table.setRowCount(0)
         self.metadata_table.setColumnCount(0)
-        self.metadata_records = []
+        self.category_selector.blockSignals(True)
+        self.category_selector.clear()
+        self.category_selector.blockSignals(False)
+        self.category_selector.setEnabled(False)
         self.column_filter_button.setEnabled(False)
         self.select_files_button.setEnabled(False)
         self.status_label.setText(f"Extracting metadata from {len(file_paths)} files…")
@@ -192,39 +222,113 @@ class MainWindow(QMainWindow):
         self.select_files_button.setEnabled(bool(self.exiftool_path))
 
     def _populate_metadata_table(self, records: list[MetadataFile]) -> None:
-        """Store extracted metadata and show all newly available columns."""
-        previous_columns = set(self.available_metadata_columns)
-        available_columns = metadata_columns(records)
-        available_set = set(available_columns)
-        new_columns = available_set - previous_columns
+        """Group files by format and prepare a separate table for each group."""
+        grouped_records: dict[str, list[MetadataFile]] = {}
+        for record in records:
+            category = metadata_category(record.path)
+            grouped_records.setdefault(category, []).append(record)
 
-        self.metadata_records = records
-        self.available_metadata_columns = available_columns
-        self.selected_metadata_columns = (
-            self.selected_metadata_columns & available_set
-        ) | new_columns
-        for tag in available_columns:
-            if tag not in self.metadata_column_order:
-                self.metadata_column_order.append(tag)
-        self.column_filter_button.setEnabled(bool(available_columns))
+        previous_groups = self.metadata_groups
+        self.metadata_groups = {}
+        for category, group_records in grouped_records.items():
+            available_columns = metadata_columns(group_records)
+            available_set = set(available_columns)
+            previous = previous_groups.get(category)
+            previous_columns = set(previous.available_columns) if previous else set()
+            previous_selection = previous.selected_columns if previous else set()
+            selected_columns = (
+                previous_selection & available_set
+            ) | (available_set - previous_columns)
+            column_order = list(previous.column_order) if previous else [None]
+            for tag in available_columns:
+                if tag not in column_order:
+                    column_order.append(tag)
+
+            self.metadata_groups[category] = MetadataGroup(
+                records=group_records,
+                available_columns=available_columns,
+                selected_columns=selected_columns,
+                column_order=column_order,
+            )
+
+        self.category_selector.blockSignals(True)
+        self.category_selector.clear()
+        for category, group in sorted(self.metadata_groups.items()):
+            label = f"{category} ({len(group.records)})"
+            self.category_selector.addItem(label, category)
+            self.category_selector.setItemData(
+                self.category_selector.count() - 1,
+                label,
+                Qt.ItemDataRole.ToolTipRole,
+            )
+
+        if self.active_metadata_group not in self.metadata_groups:
+            self.active_metadata_group = (
+                next(iter(sorted(self.metadata_groups)))
+                if self.metadata_groups
+                else None
+            )
+        if self.active_metadata_group is not None:
+            self.category_selector.setCurrentIndex(
+                self.category_selector.findData(self.active_metadata_group)
+            )
+            self._fit_category_selector()
+        self.category_selector.blockSignals(False)
+        self.category_selector.setEnabled(bool(self.metadata_groups))
+        if self.active_metadata_group is not None:
+            self._activate_metadata_group(self.active_metadata_group)
+        else:
+            self.column_filter_button.setEnabled(False)
+            self._render_metadata_table()
+
+    def _on_category_changed(self, index: int) -> None:
+        """Switch the table to the selected file-type group."""
+        category = self.category_selector.itemData(index)
+        if isinstance(category, str):
+            self._activate_metadata_group(category)
+
+    def _activate_metadata_group(self, category: str) -> None:
+        """Display a group's files and enable its available column controls."""
+        if category not in self.metadata_groups:
+            return
+        self.active_metadata_group = category
+        group = self.metadata_groups[category]
+        self.column_filter_button.setEnabled(bool(group.available_columns))
         self._render_metadata_table()
+
+    def _fit_category_selector(self) -> None:
+        """Size the selector to its longest actual category label."""
+        metrics = self.category_selector.fontMetrics()
+        widest_label = max(
+            metrics.horizontalAdvance(self.category_selector.itemText(index))
+            for index in range(self.category_selector.count())
+        )
+        current_label = metrics.horizontalAdvance(self.category_selector.currentText())
+        decoration_width = max(
+            0,
+            self.category_selector.sizeHint().width() - current_label,
+        )
+        required_width = widest_label + decoration_width
+        self.category_selector.setMinimumWidth(required_width)
+        self.category_selector.view().setMinimumWidth(required_width)
 
     def _render_metadata_table(self) -> None:
         """Render the current files using the selected metadata columns."""
+        group = self.metadata_groups.get(self.active_metadata_group or "")
+        if group is None:
+            return
+
         self._rendering_metadata_table = True
         try:
             self._reset_header_order()
-            visible_tags = set(self.available_metadata_columns) & (
-                self.selected_metadata_columns
-            )
+            visible_tags = set(group.available_columns) & group.selected_columns
             displayed_columns = [
-                tag
-                for tag in self.metadata_column_order
+                tag for tag in group.column_order
                 if tag is None or tag in visible_tags
             ]
             if None not in displayed_columns:
                 displayed_columns.insert(0, None)
-            for tag in self.available_metadata_columns:
+            for tag in group.available_columns:
                 if tag in visible_tags and tag not in displayed_columns:
                     displayed_columns.append(tag)
 
@@ -232,13 +336,13 @@ class MainWindow(QMainWindow):
             columns = [tag for tag in displayed_columns if tag is not None]
             labels = metadata_column_labels(columns)
             self.metadata_table.clear()
-            self.metadata_table.setRowCount(len(self.metadata_records))
+            self.metadata_table.setRowCount(len(group.records))
             self.metadata_table.setColumnCount(len(displayed_columns))
             self.metadata_table.setHorizontalHeaderLabels(
                 ["File" if tag is None else labels[tag] for tag in displayed_columns]
             )
 
-            for row, record in enumerate(self.metadata_records):
+            for row, record in enumerate(group.records):
                 for column_index, tag in enumerate(displayed_columns):
                     if tag is None:
                         item = QTableWidgetItem(Path(record.path).name)
@@ -284,20 +388,27 @@ class MainWindow(QMainWindow):
         ]
         visible_columns = set(self.displayed_metadata_columns)
         hidden_order = [
-            tag for tag in self.metadata_column_order if tag not in visible_columns
+            tag
+            for tag in self.metadata_groups[self.active_metadata_group].column_order
+            if tag not in visible_columns
         ]
-        self.metadata_column_order = visible_order + hidden_order
+        self.metadata_groups[self.active_metadata_group].column_order = (
+            visible_order + hidden_order
+        )
 
     def _show_column_filter(self) -> None:
         """Let the user choose which available metadata tags to display."""
-        labels = metadata_column_labels(self.available_metadata_columns)
+        if self.active_metadata_group is None:
+            return
+        group = self.metadata_groups[self.active_metadata_group]
+        labels = metadata_column_labels(group.available_columns)
         dialog = ColumnFilterDialog(
             labels,
-            self.selected_metadata_columns,
+            group.selected_columns,
             self,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.selected_metadata_columns = dialog.selected_columns
+            group.selected_columns = dialog.selected_columns
             self._render_metadata_table()
 
     def _show_installation_help(self) -> None:
