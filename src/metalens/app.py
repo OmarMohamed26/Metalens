@@ -62,9 +62,9 @@ class MainWindow(QMainWindow):
             QTableWidget.SelectionBehavior.SelectRows
         )
         header = self.metadata_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setMinimumSectionSize(100)
-        header.setMaximumSectionSize(260)
+        header.setResizeContentsPrecision(-1)
         header.setSectionsMovable(False)
         self.metadata_table.verticalHeader().hide()
 

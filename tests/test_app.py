@@ -125,5 +125,28 @@ def test_metadata_table_compares_tags_across_files(
     assert table.item(1, 3).text() == "Nikon"
     assert table.item(0, 4) is None
     assert table.horizontalHeader().sectionResizeMode(0) == (
-        QHeaderView.ResizeMode.ResizeToContents
+        QHeaderView.ResizeMode.Interactive
     )
+
+
+def test_long_metadata_columns_fit_and_can_be_resized(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window._populate_metadata_table(
+        [
+            MetadataFile(
+                path="/photos/one.jpg",
+                tags={
+                    "XMP:DeliberatelyLongMetadataAttributeNameForColumnSizing": "value"
+                },
+            )
+        ]
+    )
+
+    header = window.metadata_table.horizontalHeader()
+    assert header.sectionResizeMode(1) == QHeaderView.ResizeMode.Interactive
+    assert window.metadata_table.columnWidth(1) >= header.sectionSizeHint(1)
