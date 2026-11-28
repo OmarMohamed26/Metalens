@@ -1,8 +1,10 @@
 """Settings window for application-wide preferences."""
 
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFormLayout,
     QGroupBox,
     QLabel,
     QRadioButton,
@@ -12,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from metalens.metadata import GroupingPolicy
+from metalens.theme import ThemeMode
 
 
 class SettingsDialog(QDialog):
@@ -21,16 +24,33 @@ class SettingsDialog(QDialog):
         self,
         grouping_policy: GroupingPolicy,
         parent: QWidget | None = None,
+        *,
+        theme_mode: ThemeMode = ThemeMode.SYSTEM,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.resize(640, 480)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Choose how files are grouped in comparisons."))
+        layout.addWidget(QLabel("Customize the appearance and file grouping."))
 
         self.settings_content = QWidget()
         content_layout = QVBoxLayout(self.settings_content)
+        appearance_box = QGroupBox("Appearance")
+        appearance_layout = QFormLayout(appearance_box)
+        self.theme_selector = QComboBox()
+        self.theme_selector.addItem("System", ThemeMode.SYSTEM.value)
+        self.theme_selector.addItem("Light", ThemeMode.LIGHT.value)
+        self.theme_selector.addItem("Dark", ThemeMode.DARK.value)
+        self.theme_selector.setCurrentIndex(
+            self.theme_selector.findData(theme_mode.value)
+        )
+        self.theme_selector.setToolTip(
+            "Use the system appearance or choose a light or dark theme."
+        )
+        appearance_layout.addRow("Color theme", self.theme_selector)
+        content_layout.addWidget(appearance_box)
+
         grouping_box = QGroupBox("File grouping")
         grouping_layout = QVBoxLayout(grouping_box)
 
@@ -74,3 +94,9 @@ class SettingsDialog(QDialog):
         if self.extension_option.isChecked():
             return GroupingPolicy.EXTENSION
         return GroupingPolicy.FILE_TYPE
+
+    @property
+    def theme_mode(self) -> ThemeMode:
+        """Return the selected application color theme."""
+        selected = self.theme_selector.currentData()
+        return ThemeMode(selected) if isinstance(selected, str) else ThemeMode.SYSTEM

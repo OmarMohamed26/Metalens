@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QProcess, QSettings, QSize, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QPalette
+from PySide6.QtGui import QBrush, QFont, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QStyle,
     QTableWidget,
     QTabWidget,
@@ -53,6 +55,12 @@ from metalens.table_filter import (
     FilterableHeaderView,
     MetadataValueFilterDialog,
     SortableMetadataItem,
+)
+from metalens.theme import (
+    ThemeMode,
+    apply_theme,
+    difference_value_brushes,
+    metadata_icon,
 )
 
 
@@ -92,6 +100,22 @@ class MainWindow(QMainWindow):
         except ValueError:
             self.grouping_policy = GroupingPolicy.FILE_TYPE
 
+        try:
+            self.theme_mode = ThemeMode(
+                self.settings.value(
+                    "theme_mode",
+                    ThemeMode.SYSTEM.value,
+                    type=str,
+                )
+            )
+        except ValueError:
+            self.theme_mode = ThemeMode.SYSTEM
+        application_instance = QApplication.instance()
+        if not isinstance(application_instance, QApplication):
+            raise RuntimeError("Metalens requires a QApplication instance.")
+        application = application_instance
+        apply_theme(application, self.theme_mode)
+
         self.exiftool_path = find_exiftool()
         self.metadata_groups: dict[str, MetadataGroup] = {}
         self.metadata_records: list[MetadataFile] = []
@@ -105,11 +129,21 @@ class MainWindow(QMainWindow):
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
         self.select_files_button = QPushButton("Choose files")
+        self.select_files_button.setObjectName("primaryAction")
+        self.select_files_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton)
+        )
         self.select_files_button.clicked.connect(self._choose_files)
         self.import_button = QPushButton("Import…")
+        self.import_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton)
+        )
         self.import_button.setToolTip("Import metadata from a CSV or JSON file.")
         self.import_button.clicked.connect(self._import_metadata)
         self.export_button = QPushButton("Export…")
+        self.export_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton)
+        )
         self.export_button.setToolTip("Export the comparison to a CSV or JSON file.")
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self._export_metadata)
@@ -176,34 +210,91 @@ class MainWindow(QMainWindow):
         header.sectionMoved.connect(self._remember_column_order)
         self.metadata_table.verticalHeader().hide()
 
-        self.preview_container = QWidget()
+        self.content_stack = QStackedWidget()
+        self.empty_state_widget = self._create_empty_state()
+        self.content_stack.addWidget(self.metadata_table)
+        self.content_stack.addWidget(self.empty_state_widget)
+        self.content_stack.setCurrentWidget(self.empty_state_widget)
+
+        self.preview_container = QFrame()
+        self.preview_container.setObjectName("previewPanel")
+        self.preview_container.setFrameShape(QFrame.Shape.StyledPanel)
         preview_layout = QVBoxLayout(self.preview_container)
-        preview_layout.setContentsMargins(0, 0, 0, 0)
-        preview_layout.addWidget(self.preview_widget)
+        preview_layout.setContentsMargins(10, 8, 10, 10)
+        preview_layout.setSpacing(8)
+        preview_header = QHBoxLayout()
+        preview_title = QLabel("Preview")
+        preview_title_font = QFont(preview_title.font())
+        preview_title_font.setBold(True)
+        preview_title.setFont(preview_title_font)
+        preview_header.addWidget(preview_title)
+        preview_header.addStretch()
+        self.close_preview_button = QToolButton()
+        self.close_preview_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DialogCloseButton)
+        )
+        self.close_preview_button.setToolTip("Close preview")
+        self.close_preview_button.setAccessibleName("Close preview")
+        self.close_preview_button.setAutoRaise(True)
+        self.close_preview_button.clicked.connect(self._close_preview)
+        preview_header.addWidget(self.close_preview_button)
+        preview_layout.addLayout(preview_header)
+        preview_layout.addWidget(self.preview_widget, 1)
         self.preview_container.hide()
 
         self.comparison_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.comparison_splitter.addWidget(self.metadata_table)
+        self.comparison_splitter.addWidget(self.content_stack)
         self.comparison_splitter.addWidget(self.preview_container)
         self.comparison_splitter.setStretchFactor(0, 4)
         self.comparison_splitter.setStretchFactor(1, 1)
         self.comparison_splitter.setSizes([780, 260])
 
-        buttons = QHBoxLayout()
-        buttons.addWidget(self.select_files_button)
-        buttons.addWidget(self.import_button)
-        buttons.addWidget(self.export_button)
-        buttons.addWidget(self.remove_selected_button)
-        buttons.addWidget(self.highlight_differences_checkbox)
-        buttons.addWidget(QLabel("File group:"))
-        buttons.addWidget(self.category_selector)
-        buttons.addWidget(self.column_filter_button)
-        buttons.addWidget(self.installation_button)
-        buttons.addStretch()
+        title_label = QLabel("Metadata comparison")
+        title_font = QFont(title_label.font())
+        title_font.setPointSize(title_font.pointSize() + 5)
+        title_font.setBold(True)
+        title_label.setFont(title_font)
+        title_label.setAccessibleName("Metadata comparison")
+        subtitle_label = QLabel(
+            "Compare files side by side, inspect differences, and export results."
+        )
+        subtitle_label.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        heading = QVBoxLayout()
+        heading.setSpacing(2)
+        heading.addWidget(title_label)
+        heading.addWidget(subtitle_label)
+
+        header = QHBoxLayout()
+        header.addLayout(heading)
+        header.addStretch()
+        header.addWidget(self.select_files_button)
+        header.addWidget(self.import_button)
+        header.addWidget(self.export_button)
+
+        controls_frame = QFrame()
+        controls_frame.setObjectName("controlTray")
+        controls_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        controls = QHBoxLayout(controls_frame)
+        controls.setContentsMargins(10, 6, 10, 6)
+        controls.addWidget(self.remove_selected_button)
+        controls.addWidget(self.highlight_differences_checkbox)
+        controls.addWidget(QLabel("File group"))
+        controls.addWidget(self.category_selector, 1)
+        controls.addWidget(self.column_filter_button)
+        controls.addWidget(self.installation_button)
+        controls.addStretch()
+
+        divider = QFrame()
+        divider.setFrameShape(QFrame.Shape.HLine)
+        divider.setFrameShadow(QFrame.Shadow.Sunken)
 
         layout = QVBoxLayout()
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+        layout.addLayout(header)
+        layout.addWidget(divider)
+        layout.addWidget(controls_frame)
         layout.addWidget(self.status_label)
-        layout.addLayout(buttons)
         layout.addWidget(self.progress_bar)
         layout.addWidget(self.comparison_splitter, 1)
 
@@ -266,6 +357,10 @@ class MainWindow(QMainWindow):
         self.process = QProcess(self)
         self.process.finished.connect(self._on_process_finished)
         self.process.errorOccurred.connect(self._on_process_error)
+        application.paletteChanged.connect(self._on_application_palette_changed)
+        application.styleHints().colorSchemeChanged.connect(
+            self._on_system_color_scheme_changed
+        )
 
         if self.exiftool_path:
             self.status_label.setText("Choose files to compare.")
@@ -275,6 +370,62 @@ class MainWindow(QMainWindow):
                 "ExifTool was not found. Install it to inspect file metadata."
             )
             self.select_files_button.setEnabled(False)
+            self.empty_choose_files_button.setEnabled(False)
+
+    def _create_empty_state(self) -> QFrame:
+        """Create a helpful landing panel for an empty comparison."""
+        empty_state = QFrame()
+        empty_state.setAccessibleName("No comparison loaded")
+        empty_state.setAccessibleDescription(
+            "Choose files to extract metadata or import an existing comparison."
+        )
+
+        content = QVBoxLayout(empty_state)
+        content.setContentsMargins(32, 32, 32, 32)
+        content.setSpacing(12)
+        content.addStretch(3)
+
+        icon = QLabel()
+        icon.setPixmap(metadata_icon(QApplication.palette()))
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        content.addWidget(icon)
+
+        title = QLabel("Start a metadata comparison")
+        title_font = QFont(title.font())
+        title_font.setPointSize(title_font.pointSize() + 3)
+        title_font.setBold(True)
+        title.setFont(title_font)
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        content.addWidget(title)
+
+        description = QLabel(
+            "Choose files to inspect with ExifTool, or import a CSV or JSON export."
+        )
+        description.setWordWrap(True)
+        description.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        description.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        content.addWidget(description)
+
+        actions = QHBoxLayout()
+        actions.addStretch()
+        self.empty_choose_files_button = QPushButton("Choose files")
+        self.empty_choose_files_button.setObjectName("primaryAction")
+        self.empty_choose_files_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton)
+        )
+        self.empty_choose_files_button.setEnabled(bool(self.exiftool_path))
+        self.empty_choose_files_button.clicked.connect(self._choose_files)
+        actions.addWidget(self.empty_choose_files_button)
+        self.empty_import_button = QPushButton("Import metadata…")
+        self.empty_import_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton)
+        )
+        self.empty_import_button.clicked.connect(self._import_metadata)
+        actions.addWidget(self.empty_import_button)
+        actions.addStretch()
+        content.addLayout(actions)
+        content.addStretch(4)
+        return empty_state
 
     def _choose_files(self) -> None:
         """Ask the user for files and start asynchronous metadata extraction."""
@@ -293,6 +444,8 @@ class MainWindow(QMainWindow):
         self.category_selector.setEnabled(False)
         self.column_filter_button.setEnabled(False)
         self.select_files_button.setEnabled(False)
+        self.empty_choose_files_button.setEnabled(False)
+        self.empty_import_button.setEnabled(False)
         self.import_button.setEnabled(False)
         self.export_button.setEnabled(False)
         self.status_label.setText(f"Extracting metadata from {len(file_paths)} files…")
@@ -418,6 +571,8 @@ class MainWindow(QMainWindow):
         self._extraction_running = False
         self.progress_bar.hide()
         self.select_files_button.setEnabled(bool(self.exiftool_path))
+        self.empty_choose_files_button.setEnabled(bool(self.exiftool_path))
+        self.empty_import_button.setEnabled(True)
         self.import_button.setEnabled(True)
         self.export_button.setEnabled(bool(self.metadata_records))
         self.category_selector.setEnabled(bool(self.metadata_groups))
@@ -569,6 +724,28 @@ class MainWindow(QMainWindow):
         else:
             self.preview_widget.clear_preview()
             self.preview_container.hide()
+
+    def _close_preview(self) -> None:
+        """Close the preview and clear its current row selection."""
+        self.metadata_table.clearSelection()
+        self.preview_widget.clear_preview()
+        self.preview_container.hide()
+
+    def _on_application_palette_changed(self, _palette: QPalette) -> None:
+        """Refresh value colors when the system theme changes at runtime."""
+        if self.theme_mode is ThemeMode.SYSTEM:
+            self._apply_difference_highlighting()
+
+    def _on_system_color_scheme_changed(self, _scheme: Qt.ColorScheme) -> None:
+        """Restore Qt's system palette when the operating-system theme changes."""
+        if self.theme_mode is not ThemeMode.SYSTEM:
+            return
+
+        application = QApplication.instance()
+        if not isinstance(application, QApplication):
+            raise RuntimeError("Metalens requires a QApplication instance.")
+        apply_theme(application, ThemeMode.SYSTEM)
+        self._apply_difference_highlighting()
 
     def _record_for_table_row(self, row: int) -> MetadataFile | None:
         if row < 0 or None not in self.displayed_metadata_columns:
@@ -755,17 +932,32 @@ class MainWindow(QMainWindow):
 
     def _open_settings(self) -> None:
         """Show settings and apply the grouping policy when accepted."""
-        dialog = SettingsDialog(self.grouping_policy, self)
+        dialog = SettingsDialog(
+            self.grouping_policy,
+            self,
+            theme_mode=self.theme_mode,
+        )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
         policy = dialog.grouping_policy
-        if policy is self.grouping_policy:
+        theme_mode = dialog.theme_mode
+        if policy is self.grouping_policy and theme_mode is self.theme_mode:
             return
 
-        self.grouping_policy = policy
-        self.settings.setValue("grouping_policy", policy.value)
-        if self.metadata_records:
+        grouping_changed = policy is not self.grouping_policy
+        if grouping_changed:
+            self.grouping_policy = policy
+            self.settings.setValue("grouping_policy", policy.value)
+        if theme_mode is not self.theme_mode:
+            self.theme_mode = theme_mode
+            self.settings.setValue("theme_mode", theme_mode.value)
+            application_instance = QApplication.instance()
+            if not isinstance(application_instance, QApplication):
+                raise RuntimeError("Metalens requires a QApplication instance.")
+            application = application_instance
+            apply_theme(application, theme_mode)
+        if grouping_changed and self.metadata_records:
             self._populate_metadata_table(self.metadata_records)
 
     def _on_category_changed(self, index: int) -> None:
@@ -803,6 +995,7 @@ class MainWindow(QMainWindow):
         """Render the current files using the selected metadata columns."""
         group = self.metadata_groups.get(self.active_metadata_group or "")
         if group is None:
+            self.content_stack.setCurrentWidget(self.empty_state_widget)
             self._records_by_id = {}
             self.preview_widget.clear_preview()
             self.preview_container.hide()
@@ -817,6 +1010,7 @@ class MainWindow(QMainWindow):
             self._update_remove_selected_button()
             return
 
+        self.content_stack.setCurrentWidget(self.metadata_table)
         self._rendering_metadata_table = True
         try:
             self._records_by_id = {id(record): record for record in group.records}
@@ -895,37 +1089,22 @@ class MainWindow(QMainWindow):
         if group is None:
             return
 
-        base_color = self.metadata_table.palette().color(QPalette.ColorRole.Base)
-        light_theme = base_color.lightness() >= 128
-        saturation, brightness = (55, 255) if light_theme else (180, 110)
-        text_color = QColor(32, 32, 32) if light_theme else QColor(255, 255, 255)
-        text_brush = QBrush(text_color)
+        application = QApplication.instance()
+        if not isinstance(application, QApplication):
+            raise RuntimeError("Metalens requires a QApplication instance.")
 
         for column_index, tag in enumerate(self.displayed_metadata_columns):
             if tag is None:
                 continue
 
-            distinct_values = list(
-                dict.fromkeys(
-                    format_metadata_value(record.tags.get(tag))
-                    for record in group.records
-                )
+            values = [
+                format_metadata_value(record.tags.get(tag)) for record in group.records
+            ]
+            value_brushes = (
+                difference_value_brushes(application.palette(), values)
+                if self.highlight_differences_checkbox.isChecked()
+                else {}
             )
-            value_brushes: dict[str, QBrush] = {}
-            if (
-                self.highlight_differences_checkbox.isChecked()
-                and len(distinct_values) > 1
-            ):
-                value_brushes = {
-                    value: QBrush(
-                        QColor.fromHsv(
-                            round(index * 137.508) % 360,
-                            saturation,
-                            brightness,
-                        )
-                    )
-                    for index, value in enumerate(distinct_values)
-                }
 
             for row in range(self.metadata_table.rowCount()):
                 item = self.metadata_table.item(row, column_index)
@@ -936,9 +1115,14 @@ class MainWindow(QMainWindow):
                         if record is not None
                         else ""
                     )
-                    brush = value_brushes.get(value)
-                    item.setBackground(brush if brush is not None else QBrush())
-                    item.setForeground(text_brush if brush is not None else QBrush())
+                    brushes = value_brushes.get(value)
+                    if brushes is None:
+                        item.setBackground(QBrush())
+                        item.setForeground(QBrush())
+                    else:
+                        background_brush, foreground_brush = brushes
+                        item.setBackground(background_brush)
+                        item.setForeground(foreground_brush)
 
     def _reset_header_order(self) -> None:
         """Put existing sections in logical order before rebuilding the table."""

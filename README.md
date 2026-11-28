@@ -17,15 +17,20 @@ Use **Import…** to append metadata from JSON or CSV exports. **Export…** ope
 save dialog where you can choose JSON or CSV for the full comparison. JSON
 preserves value types; CSV imports values as text.
 Selecting a row opens a resizable preview pane to the right of the table for supported
-images, video, and PDFs; drag the divider to adjust its width, and clearing the
-selection hides the pane. Video previews show the first frame before playback and
+images, video, and PDFs; drag the divider to adjust its width, or use **Close preview**
+to dismiss it. Video previews show the first frame before playback and
 include click-to-seek and draggable timelines, elapsed and total time, 10-second skip
 controls, and adjustable playback speed.
 Unsupported formats, including PowerPoint files, show an explanatory message
 while their metadata remains available.
 Click the **Settings** gear at the bottom of the left activity bar to open the
-settings window. Under **File grouping**, choose broad file-type categories or
-individual extensions. The selected grouping policy is saved between launches.
+settings window. Under **Appearance**, choose System, Light, or Dark; System
+follows palette changes reported by the operating system, and the choice is saved
+between launches. Under **File grouping**, choose broad file-type
+categories or individual extensions. The selected grouping policy is saved too.
+UI colors and component styles are centralized in
+[`theme.py`](./src/metalens/theme.py); use its palette roles and shared component
+styles when adding controls rather than introducing widget-specific colors.
 
 Each table automatically includes its available metadata tags while hiding the
 duplicate filename, ExifTool version, file permissions, and extension-derived

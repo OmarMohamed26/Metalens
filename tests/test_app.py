@@ -2,9 +2,10 @@
 
 import pytest
 from PySide6.QtCore import QPoint, QProcess, QSettings, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPdfWriter
+from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QPdfWriter
 from PySide6.QtPdfWidgets import QPdfView
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -27,6 +28,7 @@ from metalens.metadata_io import (
 )
 from metalens.settings_dialog import SettingsDialog
 from metalens.table_filter import FilterableHeaderView, MetadataValueFilterDialog
+from metalens.theme import ThemeMode
 
 
 def _required_item(item: QTableWidgetItem | None) -> QTableWidgetItem:
@@ -77,6 +79,9 @@ def test_main_window_shows_install_help_when_exiftool_is_missing(
     assert "not found" in window.status_label.text()
     assert not window.installation_button.isHidden()
     assert not window.column_filter_button.isEnabled()
+    assert window.content_stack.currentWidget() is window.empty_state_widget
+    assert not window.empty_choose_files_button.isEnabled()
+    assert window.empty_import_button.isEnabled()
     assert window.tabs.tabPosition() == QTabWidget.TabPosition.West
     assert window.tabs.tabText(0) == ""
     assert window.tabs.tabToolTip(0) == "View & Compare"
@@ -93,10 +98,15 @@ def test_settings_dialog_edits_grouping_policy(qtbot: QtBot) -> None:
     assert dialog.windowTitle() == "Settings"
     assert dialog.file_type_option.isChecked()
     assert dialog.grouping_policy is GroupingPolicy.FILE_TYPE
+    assert dialog.theme_mode is ThemeMode.SYSTEM
 
     dialog.extension_option.setChecked(True)
+    dialog.theme_selector.setCurrentIndex(
+        dialog.theme_selector.findData(ThemeMode.DARK.value)
+    )
 
     assert dialog.grouping_policy is GroupingPolicy.EXTENSION
+    assert dialog.theme_mode is ThemeMode.DARK
 
 
 def test_install_help_button_displays_platform_guidance(
@@ -135,6 +145,50 @@ def test_main_window_hides_detected_exiftool_path(
     assert window.status_label.text() == "Choose files to compare."
     assert "/usr/bin/exiftool" not in window.status_label.text()
     assert window.installation_button.isHidden()
+
+
+def test_empty_state_changes_to_comparison_table_when_records_load(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+
+    assert window.content_stack.currentWidget() is window.empty_state_widget
+    assert window.empty_choose_files_button.isEnabled()
+
+    record = MetadataFile(path="/photos/image.jpg", tags={"EXIF:Make": "Canon"})
+    window._populate_metadata_table([record])
+    assert window.content_stack.currentWidget() is window.metadata_table
+
+    window._populate_metadata_table([])
+    assert window.content_stack.currentWidget() is window.empty_state_widget
+
+
+def test_system_theme_recolors_differences_after_palette_change(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window._populate_metadata_table(
+        [
+            MetadataFile(path="/photos/one.jpg", tags={"EXIF:Make": "Canon"}),
+            MetadataFile(path="/photos/two.jpg", tags={"EXIF:Make": "Nikon"}),
+        ]
+    )
+    make_column = window.displayed_metadata_columns.index("EXIF:Make")
+    item = _required_item(window.metadata_table.item(0, make_column))
+    dark_palette = QPalette(QApplication.palette())
+    dark_palette.setColor(QPalette.ColorRole.Base, QColor("#17191f"))
+
+    try:
+        QApplication.setPalette(dark_palette)
+        assert item.foreground().color() == QColor("#ffffff")
+    finally:
+        QApplication.setPalette(QPalette())
 
 
 def test_metadata_table_compares_tags_across_files(
@@ -496,6 +550,13 @@ def test_selecting_a_table_row_displays_its_image_preview(
     window.metadata_table.setCurrentCell(0, 1)
 
     assert window.preview_widget._source_pixmap is original_pixmap
+    window.close_preview_button.click()
+    assert window.preview_container.isHidden()
+    assert window.preview_widget.current_path is None
+    assert not window.metadata_table.selectionModel().selectedRows()
+
+    window.metadata_table.selectRow(0)
+    assert not window.preview_container.isHidden()
 
 
 def test_preview_pane_can_be_expanded_beyond_default_width(
@@ -711,6 +772,9 @@ def test_grouping_policy_persists_and_regroups_loaded_files(
 
     def select_extension(dialog: SettingsDialog) -> QDialog.DialogCode:
         dialog.extension_option.setChecked(True)
+        dialog.theme_selector.setCurrentIndex(
+            dialog.theme_selector.findData(ThemeMode.DARK.value)
+        )
         return QDialog.DialogCode.Accepted
 
     monkeypatch.setattr(SettingsDialog, "exec", select_extension)
@@ -719,12 +783,15 @@ def test_grouping_policy_persists_and_regroups_loaded_files(
     assert set(window.metadata_groups) == {".jpg", ".png", "No extension"}
     assert window.grouping_policy is GroupingPolicy.EXTENSION
     assert settings.value("grouping_policy") == GroupingPolicy.EXTENSION.value
+    assert window.theme_mode is ThemeMode.DARK
+    assert settings.value("theme_mode") == ThemeMode.DARK.value
 
     reopened = app.MainWindow(
         settings=QSettings(str(settings_path), QSettings.Format.IniFormat)
     )
     qtbot.addWidget(reopened)
     assert reopened.grouping_policy is GroupingPolicy.EXTENSION
+    assert reopened.theme_mode is ThemeMode.DARK
     assert reopened.settings_button.accessibleName() == "Settings"
 
 
