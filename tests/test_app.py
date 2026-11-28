@@ -1,7 +1,7 @@
 """Tests for the application window and ExifTool setup guidance."""
 
 import pytest
-from PySide6.QtCore import QProcess, QSettings, Qt
+from PySide6.QtCore import QPoint, QProcess, QSettings, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPdfWriter
 from PySide6.QtPdfWidgets import QPdfView
 from PySide6.QtWidgets import (
@@ -20,6 +20,7 @@ from metalens.column_filter import ColumnFilterDialog
 from metalens.exiftool import find_exiftool, installation_instructions
 from metalens.metadata import GroupingPolicy, MetadataFile
 from metalens.settings_dialog import SettingsDialog
+from metalens.table_filter import FilterableHeaderView, MetadataValueFilterDialog
 
 
 def _required_item(item: QTableWidgetItem | None) -> QTableWidgetItem:
@@ -186,6 +187,136 @@ def test_metadata_table_compares_tags_across_files(
     assert table.horizontalHeader().isFirstSectionMovable()
     assert table.horizontalHeader().defaultAlignment() & Qt.AlignmentFlag.AlignHCenter
     assert window.column_filter_button.isEnabled()
+
+
+def test_header_sorting_orders_numeric_values_and_keeps_file_actions_correct(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    records = [
+        MetadataFile(path="/photos/hundred.jpg", tags={"EXIF:ISO": 100}),
+        MetadataFile(path="/photos/twenty.jpg", tags={"EXIF:ISO": 20}),
+        MetadataFile(path="/photos/three.jpg", tags={"EXIF:ISO": 3}),
+    ]
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    window._populate_metadata_table(records)
+    iso_column = window.displayed_metadata_columns.index("EXIF:ISO")
+    file_column = window.displayed_metadata_columns.index(None)
+    header = window.metadata_table.horizontalHeader()
+    click_x = header.sectionViewportPosition(iso_column) + 35
+    click_y = header.height() // 2
+
+    qtbot.mouseClick(
+        header.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=QPoint(click_x, click_y),
+    )
+
+    assert [
+        _required_item(window.metadata_table.item(row, file_column)).text()
+        for row in range(window.metadata_table.rowCount())
+    ] == ["three.jpg", "twenty.jpg", "hundred.jpg"]
+    assert window.metadata_groups["Images"].sort_order is Qt.SortOrder.AscendingOrder
+
+    qtbot.mouseClick(
+        header.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=QPoint(click_x, click_y),
+    )
+    assert [
+        _required_item(window.metadata_table.item(row, file_column)).text()
+        for row in range(window.metadata_table.rowCount())
+    ] == ["hundred.jpg", "twenty.jpg", "three.jpg"]
+
+    qtbot.mouseClick(
+        header.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=QPoint(click_x, click_y),
+    )
+    window.metadata_table.selectRow(0)
+
+    assert window.preview_widget.current_path == "/photos/three.jpg"
+    window.remove_selected_button.click()
+
+    assert [record.path for record in window.metadata_records] == [
+        "/photos/hundred.jpg",
+        "/photos/twenty.jpg",
+    ]
+
+
+def test_column_value_filters_combine_and_can_be_cleared(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    choices = [{"Canon"}, {"100"}]
+
+    def accept_values(dialog: MetadataValueFilterDialog) -> QDialog.DialogCode:
+        selected = choices.pop(0)
+        for row in range(dialog.value_list.count()):
+            item = dialog.value_list.item(row)
+            item.setCheckState(
+                Qt.CheckState.Checked
+                if item.data(Qt.ItemDataRole.UserRole) in selected
+                else Qt.CheckState.Unchecked
+            )
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(MetadataValueFilterDialog, "exec", accept_values)
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window._populate_metadata_table(
+        [
+            MetadataFile(
+                path="/photos/one.jpg",
+                tags={"EXIF:Make": "Canon", "EXIF:ISO": 100},
+            ),
+            MetadataFile(
+                path="/photos/two.jpg",
+                tags={"EXIF:Make": "Canon", "EXIF:ISO": 200},
+            ),
+            MetadataFile(
+                path="/photos/three.jpg",
+                tags={"EXIF:Make": "Nikon", "EXIF:ISO": 100},
+            ),
+        ]
+    )
+    window._edit_column_filter("EXIF:Make", "Make")
+    window._edit_column_filter("EXIF:ISO", "ISO")
+    file_column = window.displayed_metadata_columns.index(None)
+    window._sort_metadata_column(
+        window.displayed_metadata_columns.index("EXIF:ISO"),
+        Qt.SortOrder.DescendingOrder,
+    )
+
+    visible_names = [
+        _required_item(window.metadata_table.item(row, file_column)).text()
+        for row in range(window.metadata_table.rowCount())
+        if not window.metadata_table.isRowHidden(row)
+    ]
+    assert visible_names == ["one.jpg"]
+    filter_header = window.metadata_table.horizontalHeader()
+    assert isinstance(filter_header, FilterableHeaderView)
+    assert filter_header.active_filter_sections == {
+        window.displayed_metadata_columns.index("EXIF:Make"),
+        window.displayed_metadata_columns.index("EXIF:ISO"),
+    }
+
+    window._clear_column_filter("EXIF:Make")
+    assert [
+        _required_item(window.metadata_table.item(row, file_column)).text()
+        for row in range(window.metadata_table.rowCount())
+        if not window.metadata_table.isRowHidden(row)
+    ] == ["one.jpg", "three.jpg"]
+
+    window._clear_all_column_filters()
+    assert all(
+        not window.metadata_table.isRowHidden(row)
+        for row in range(window.metadata_table.rowCount())
+    )
 
 
 def test_selecting_a_table_row_displays_its_image_preview(

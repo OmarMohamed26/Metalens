@@ -24,7 +24,9 @@ individual extensions. The selected grouping policy is saved between launches.
 Each table automatically includes its available metadata tags while hiding the
 duplicate filename, ExifTool version, file permissions, and extension-derived
 file type. Use **Choose columns** to search and select the metadata fields
-displayed in the table; new fields are selected by default. Drag any table
+displayed in the table; new fields are selected by default. Click a header's
+drop-down to sort or filter by its values; filters across columns combine and
+can be cleared from the header menu. Click a header to sort, and drag any table
 header to reorder columns.
 
 ## Requirements

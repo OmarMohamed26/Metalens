@@ -1,10 +1,10 @@
 """Application entry point and metadata comparison window."""
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QSettings, QSize, Qt
+from PySide6.QtCore import QPoint, QProcess, QSettings, QSize, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -23,7 +24,6 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStyle,
     QTableWidget,
-    QTableWidgetItem,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -43,6 +43,11 @@ from metalens.metadata import (
 )
 from metalens.preview import FilePreviewWidget
 from metalens.settings_dialog import SettingsDialog
+from metalens.table_filter import (
+    FilterableHeaderView,
+    MetadataValueFilterDialog,
+    SortableMetadataItem,
+)
 
 
 @dataclass
@@ -53,6 +58,10 @@ class MetadataGroup:
     available_columns: list[str]
     selected_columns: set[str]
     column_order: list[str | None]
+    column_filters: dict[str | None, set[str]] = field(default_factory=dict)
+    sort_column: str | None = None
+    sort_order: Qt.SortOrder = Qt.SortOrder.AscendingOrder
+    sort_active: bool = False
 
 
 class MainWindow(QMainWindow):
@@ -82,6 +91,7 @@ class MainWindow(QMainWindow):
         self.metadata_records: list[MetadataFile] = []
         self.active_metadata_group: str | None = None
         self.displayed_metadata_columns: list[str | None] = []
+        self._records_by_id: dict[int, MetadataFile] = {}
         self._rendering_metadata_table = False
         self._extraction_running = False
 
@@ -125,12 +135,17 @@ class MainWindow(QMainWindow):
         self.metadata_table.setSelectionMode(
             QAbstractItemView.SelectionMode.ExtendedSelection
         )
+        header = FilterableHeaderView(self.metadata_table)
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(False)
+        self.metadata_table.setHorizontalHeader(header)
+        header.filter_requested.connect(self._show_column_filter_menu)
+        header.sectionClicked.connect(self._sort_clicked_column)
         self.preview_widget = FilePreviewWidget()
         self.metadata_table.itemSelectionChanged.connect(
             self._on_table_selection_changed
         )
         self.metadata_table.currentCellChanged.connect(self._on_current_cell_changed)
-        header = self.metadata_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
         header.setMinimumSectionSize(100)
@@ -343,12 +358,34 @@ class MainWindow(QMainWindow):
             for tag in available_columns:
                 if tag not in column_order:
                     column_order.append(tag)
+            column_filters = (
+                {
+                    column: set(values)
+                    for column, values in previous.column_filters.items()
+                    if column is None or column in available_set
+                }
+                if previous
+                else {}
+            )
+            sort_column = previous.sort_column if previous else None
+            sort_active = (
+                previous.sort_active
+                and (sort_column is None or sort_column in available_set)
+                if previous
+                else False
+            )
 
             self.metadata_groups[category] = MetadataGroup(
                 records=group_records,
                 available_columns=available_columns,
                 selected_columns=selected_columns,
                 column_order=column_order,
+                column_filters=column_filters,
+                sort_column=sort_column,
+                sort_order=(
+                    previous.sort_order if previous else Qt.SortOrder.AscendingOrder
+                ),
+                sort_active=sort_active,
             )
 
         self.category_selector.blockSignals(True)
@@ -420,8 +457,9 @@ class MainWindow(QMainWindow):
         row = self.metadata_table.currentRow()
         if row not in {index.row() for index in selected_rows}:
             row = selected_rows[0].row()
-        if 0 <= row < len(group.records):
-            self.preview_widget.show_file(group.records[row].path)
+        record = self._record_for_table_row(row)
+        if record is not None:
+            self.preview_widget.show_file(record.path)
             if self.preview_container.isHidden():
                 self.preview_container.show()
                 total_width = self.comparison_splitter.width()
@@ -432,6 +470,160 @@ class MainWindow(QMainWindow):
         else:
             self.preview_widget.clear_preview()
             self.preview_container.hide()
+
+    def _record_for_table_row(self, row: int) -> MetadataFile | None:
+        if row < 0 or None not in self.displayed_metadata_columns:
+            return None
+        file_column = self.displayed_metadata_columns.index(None)
+        item = self.metadata_table.item(row, file_column)
+        if item is None:
+            return None
+        record_id = item.data(Qt.ItemDataRole.UserRole)
+        return (
+            self._records_by_id.get(record_id) if isinstance(record_id, int) else None
+        )
+
+    def _show_column_filter_menu(
+        self,
+        logical_index: int,
+        global_position: QPoint,
+    ) -> None:
+        group = self.metadata_groups.get(self.active_metadata_group or "")
+        if group is None or not 0 <= logical_index < len(
+            self.displayed_metadata_columns
+        ):
+            return
+
+        column = self.displayed_metadata_columns[logical_index]
+        header_item = self.metadata_table.horizontalHeaderItem(logical_index)
+        column_label = header_item.text() if header_item is not None else "Column"
+        menu = QMenu(self)
+        sort_ascending = menu.addAction("Sort ascending")
+        sort_descending = menu.addAction("Sort descending")
+        menu.addSeparator()
+        filter_values = menu.addAction("Filter by values…")
+        clear_column = menu.addAction("Clear this column filter")
+        clear_column.setEnabled(column in group.column_filters)
+        clear_all = menu.addAction("Clear all filters")
+        clear_all.setEnabled(bool(group.column_filters))
+
+        selected_action = menu.exec(global_position)
+        if selected_action is sort_ascending:
+            self._sort_metadata_column(logical_index, Qt.SortOrder.AscendingOrder)
+        elif selected_action is sort_descending:
+            self._sort_metadata_column(logical_index, Qt.SortOrder.DescendingOrder)
+        elif selected_action is filter_values:
+            self._edit_column_filter(column, column_label)
+        elif selected_action is clear_column:
+            self._clear_column_filter(column)
+        elif selected_action is clear_all:
+            self._clear_all_column_filters()
+
+    def _sort_clicked_column(self, logical_index: int) -> None:
+        group = self.metadata_groups.get(self.active_metadata_group or "")
+        if group is None or not 0 <= logical_index < len(
+            self.displayed_metadata_columns
+        ):
+            return
+
+        column = self.displayed_metadata_columns[logical_index]
+        if group.sort_active and group.sort_column == column:
+            order = (
+                Qt.SortOrder.DescendingOrder
+                if group.sort_order == Qt.SortOrder.AscendingOrder
+                else Qt.SortOrder.AscendingOrder
+            )
+        else:
+            order = Qt.SortOrder.AscendingOrder
+        self._sort_metadata_column(logical_index, order)
+
+    def _sort_metadata_column(
+        self,
+        logical_index: int,
+        order: Qt.SortOrder,
+    ) -> None:
+        group = self.metadata_groups.get(self.active_metadata_group or "")
+        if group is None or not 0 <= logical_index < len(
+            self.displayed_metadata_columns
+        ):
+            return
+
+        group.sort_column = self.displayed_metadata_columns[logical_index]
+        group.sort_order = order
+        group.sort_active = True
+        header = self.metadata_table.horizontalHeader()
+        if isinstance(header, FilterableHeaderView):
+            header.set_sort_state(logical_index, order)
+        self.metadata_table.sortItems(logical_index, order)
+        self._refresh_active_filters(clear_selection=False)
+
+    def _edit_column_filter(self, column: str | None, label: str) -> None:
+        group = self.metadata_groups.get(self.active_metadata_group or "")
+        if group is None:
+            return
+
+        values = sorted(
+            {self._filter_value(record, column) for record in group.records},
+            key=lambda value: (value != "", value.casefold()),
+        )
+        dialog = MetadataValueFilterDialog(
+            label,
+            values,
+            group.column_filters.get(column),
+            self,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            selected_values = dialog.selected_values
+            if selected_values >= set(values):
+                group.column_filters.pop(column, None)
+            else:
+                group.column_filters[column] = selected_values
+            self._refresh_active_filters()
+
+    def _clear_column_filter(self, column: str | None) -> None:
+        group = self.metadata_groups.get(self.active_metadata_group or "")
+        if group is not None:
+            group.column_filters.pop(column, None)
+            self._refresh_active_filters()
+
+    def _clear_all_column_filters(self) -> None:
+        group = self.metadata_groups.get(self.active_metadata_group or "")
+        if group is not None:
+            group.column_filters.clear()
+            self._refresh_active_filters()
+
+    def _refresh_active_filters(self, *, clear_selection: bool = True) -> None:
+        group = self.metadata_groups.get(self.active_metadata_group or "")
+        if group is None:
+            return
+
+        header = self.metadata_table.horizontalHeader()
+        if isinstance(header, FilterableHeaderView):
+            active_sections = {
+                self.displayed_metadata_columns.index(column)
+                for column in group.column_filters
+                if column in self.displayed_metadata_columns
+            }
+            header.set_active_filters(active_sections)
+
+        for row in range(self.metadata_table.rowCount()):
+            record = self._record_for_table_row(row)
+            visible = record is not None and all(
+                self._filter_value(record, column) in selected_values
+                for column, selected_values in group.column_filters.items()
+            )
+            self.metadata_table.setRowHidden(row, not visible)
+        selected_rows = self.metadata_table.selectionModel().selectedRows()
+        if clear_selection or any(
+            self.metadata_table.isRowHidden(index.row()) for index in selected_rows
+        ):
+            self.metadata_table.clearSelection()
+
+    @staticmethod
+    def _filter_value(record: MetadataFile, column: str | None) -> str:
+        if column is None:
+            return Path(record.path).name
+        return format_metadata_value(record.tags.get(column))
 
     def _remove_selected_files(self) -> None:
         """Remove selected rows from the active group and update all tables."""
@@ -444,9 +636,9 @@ class MainWindow(QMainWindow):
 
         selected_rows = self.metadata_table.selectionModel().selectedRows()
         selected_records = {
-            id(group.records[index.row()])
+            id(record)
             for index in selected_rows
-            if 0 <= index.row() < len(group.records)
+            if (record := self._record_for_table_row(index.row())) is not None
         }
         if not selected_records:
             return
@@ -512,17 +704,23 @@ class MainWindow(QMainWindow):
         """Render the current files using the selected metadata columns."""
         group = self.metadata_groups.get(self.active_metadata_group or "")
         if group is None:
+            self._records_by_id = {}
             self.preview_widget.clear_preview()
             self.preview_container.hide()
             self.metadata_table.clear()
             self.metadata_table.setRowCount(0)
             self.metadata_table.setColumnCount(0)
             self.displayed_metadata_columns = []
+            header = self.metadata_table.horizontalHeader()
+            if isinstance(header, FilterableHeaderView):
+                header.set_active_filters(set())
+                header.set_sort_state(None, Qt.SortOrder.AscendingOrder)
             self._update_remove_selected_button()
             return
 
         self._rendering_metadata_table = True
         try:
+            self._records_by_id = {id(record): record for record in group.records}
             self.preview_widget.clear_preview()
             self.preview_container.hide()
             self._reset_header_order()
@@ -553,18 +751,37 @@ class MainWindow(QMainWindow):
             for row, record in enumerate(group.records):
                 for column_index, tag in enumerate(displayed_columns):
                     if tag is None:
-                        item = QTableWidgetItem(Path(record.path).name)
+                        file_name = Path(record.path).name
+                        item = SortableMetadataItem(
+                            file_name,
+                            file_name,
+                            id(record),
+                        )
                         item.setToolTip(record.path)
                     else:
                         if tag not in record.tags:
                             continue
                         value = format_metadata_value(record.tags[tag])
-                        item = QTableWidgetItem(value)
+                        item = SortableMetadataItem(value, record.tags[tag])
                         item.setToolTip(value)
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     self.metadata_table.setItem(row, column_index, item)
 
             self.metadata_table.resizeColumnsToContents()
+            header = self.metadata_table.horizontalHeader()
+            if isinstance(header, FilterableHeaderView):
+                if (
+                    group.sort_active
+                    and group.sort_column in self.displayed_metadata_columns
+                ):
+                    sort_index = self.displayed_metadata_columns.index(
+                        group.sort_column
+                    )
+                    header.set_sort_state(sort_index, group.sort_order)
+                    self.metadata_table.sortItems(sort_index, group.sort_order)
+                else:
+                    header.set_sort_state(None, group.sort_order)
+            self._refresh_active_filters()
         finally:
             self._rendering_metadata_table = False
 
