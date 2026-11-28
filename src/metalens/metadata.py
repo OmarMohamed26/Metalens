@@ -3,8 +3,17 @@
 import json
 import re
 from dataclasses import dataclass
+from enum import Enum
 from importlib.resources import files
 from pathlib import Path
+
+
+class GroupingPolicy(Enum):
+    """Available ways to group files for metadata comparison."""
+
+    FILE_TYPE = "file_type"
+    EXTENSION = "extension"
+
 
 HIDDEN_METADATA_NAMES = frozenset(
     {
@@ -32,6 +41,14 @@ def metadata_category(path: str) -> str:
         if extension in extensions:
             return category
     return f"Other ({extension})" if extension else "Other (no extension)"
+
+
+def metadata_group(path: str, policy: GroupingPolicy) -> str:
+    """Return a file's group under the selected grouping policy."""
+    if policy is GroupingPolicy.EXTENSION:
+        extension = Path(path).suffix.casefold()
+        return extension or "No extension"
+    return metadata_category(path)
 
 
 def _load_file_type_categories() -> dict[str, frozenset[str]]:

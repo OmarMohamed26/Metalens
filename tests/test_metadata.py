@@ -3,11 +3,13 @@
 import pytest
 
 from metalens.metadata import (
+    GroupingPolicy,
     MetadataFile,
     format_metadata_value,
     metadata_category,
     metadata_column_labels,
     metadata_columns,
+    metadata_group,
     parse_metadata_json,
 )
 
@@ -32,6 +34,16 @@ def test_file_categories_group_known_formats_and_fallback_by_extension() -> None
     assert metadata_category("/sheets/budget.xlsx") == "Spreadsheets"
     assert metadata_category("/misc/data.custom") == "Other (.custom)"
     assert metadata_category("/misc/README") == "Other (no extension)"
+
+
+def test_extension_grouping_is_case_insensitive_and_handles_missing_extensions() -> (
+    None
+):
+    assert metadata_group("/photos/portrait.JPG", GroupingPolicy.EXTENSION) == ".jpg"
+    assert metadata_group("/documents/report.PDF", GroupingPolicy.EXTENSION) == ".pdf"
+    assert (
+        metadata_group("/documents/README", GroupingPolicy.EXTENSION) == "No extension"
+    )
 
 
 def test_metadata_columns_are_union_of_all_file_tags() -> None:

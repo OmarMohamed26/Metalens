@@ -8,6 +8,9 @@ into separate tables (such as Images, Documents, and Spreadsheets) to avoid
 sparse comparisons. File-type categories and extensions are configured in
 [`file_categories.json`](./src/metalens/file_categories.json); unknown
 extensions are grouped separately.
+Click the **Settings** gear at the bottom of the left activity bar to open the
+settings window. Under **File grouping**, choose broad file-type categories or
+individual extensions. The selected grouping policy is saved between launches.
 
 Each table automatically includes its available metadata tags while hiding the
 duplicate filename, ExifTool version, file permissions, and extension-derived

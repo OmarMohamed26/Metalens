@@ -4,7 +4,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QSize, Qt
+from PySide6.QtCore import QProcess, QSettings, QSize, Qt
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -29,13 +31,15 @@ from PySide6.QtWidgets import (
 from metalens.column_filter import ColumnFilterDialog
 from metalens.exiftool import find_exiftool, installation_instructions
 from metalens.metadata import (
+    GroupingPolicy,
     MetadataFile,
     format_metadata_value,
-    metadata_category,
     metadata_column_labels,
     metadata_columns,
+    metadata_group,
     parse_metadata_json,
 )
+from metalens.settings_dialog import SettingsDialog
 
 
 @dataclass
@@ -51,13 +55,28 @@ class MetadataGroup:
 class MainWindow(QMainWindow):
     """Select files and compare their ExifTool metadata in a table."""
 
-    def __init__(self) -> None:
+    def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
         self.setWindowTitle("Metalens")
         self.resize(1100, 650)
 
+        self.settings = (
+            settings if settings is not None else QSettings("Metalens", "Metalens")
+        )
+        try:
+            self.grouping_policy = GroupingPolicy(
+                self.settings.value(
+                    "grouping_policy",
+                    GroupingPolicy.FILE_TYPE.value,
+                    type=str,
+                )
+            )
+        except ValueError:
+            self.grouping_policy = GroupingPolicy.FILE_TYPE
+
         self.exiftool_path = find_exiftool()
         self.metadata_groups: dict[str, MetadataGroup] = {}
+        self.metadata_records: list[MetadataFile] = []
         self.active_metadata_group: str | None = None
         self.displayed_metadata_columns: list[str | None] = []
         self._rendering_metadata_table = False
@@ -123,23 +142,62 @@ class MainWindow(QMainWindow):
         self.tabs.setDocumentMode(True)
         self.tabs.setTabPosition(QTabWidget.TabPosition.West)
         self.tabs.setIconSize(QSize(20, 20))
+        compare_icon = self.style().standardIcon(
+            QStyle.StandardPixmap.SP_FileDialogDetailedView
+        )
         self.tabs.addTab(
             compare_tab,
-            self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView),
+            compare_icon,
             "",
         )
         self.tabs.setTabToolTip(0, "View & Compare")
         self.tabs.setTabWhatsThis(0, "Select files and compare their metadata.")
-        self.setCentralWidget(self.tabs)
+        self.tabs.tabBar().hide()
+
+        self.activity_bar = QWidget()
+        self.activity_bar.setFixedWidth(48)
+        self.activity_layout = QVBoxLayout(self.activity_bar)
+        self.activity_layout.setContentsMargins(4, 8, 4, 8)
+        self.activity_layout.setSpacing(4)
+
+        self.view_button = QToolButton()
+        self.view_button.setIcon(compare_icon)
+        self.view_button.setIconSize(QSize(20, 20))
+        self.view_button.setToolTip("View & Compare")
+        self.view_button.setAccessibleName("View and compare")
+        self.view_button.setCheckable(True)
+        self.view_button.setChecked(True)
+        self.view_button.setAutoRaise(True)
+        self.view_button.clicked.connect(lambda: self.tabs.setCurrentIndex(0))
+        self.activity_layout.addWidget(self.view_button)
+        self.activity_layout.addStretch()
+
+        self.settings_button = QToolButton()
+        self.settings_button.setText("⚙")
+        self.settings_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        settings_font = QFont(self.settings_button.font())
+        settings_font.setPointSize(20)
+        self.settings_button.setFont(settings_font)
+        self.settings_button.setToolTip("Settings")
+        self.settings_button.setAccessibleName("Settings")
+        self.settings_button.setAutoRaise(True)
+        self.settings_button.clicked.connect(self._open_settings)
+        self.activity_layout.addWidget(self.settings_button)
+
+        central_widget = QWidget()
+        central_layout = QHBoxLayout(central_widget)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(self.activity_bar)
+        central_layout.addWidget(self.tabs, 1)
+        self.setCentralWidget(central_widget)
 
         self.process = QProcess(self)
         self.process.finished.connect(self._on_process_finished)
         self.process.errorOccurred.connect(self._on_process_error)
 
         if self.exiftool_path:
-            self.status_label.setText(
-                f"ExifTool found at {self.exiftool_path}. Choose files to compare."
-            )
+            self.status_label.setText("Choose files to compare.")
             self.installation_button.hide()
         else:
             self.status_label.setText(
@@ -158,6 +216,7 @@ class MainWindow(QMainWindow):
         if not file_paths:
             return
 
+        self.metadata_records = []
         self.metadata_table.clear()
         self.metadata_table.setRowCount(0)
         self.metadata_table.setColumnCount(0)
@@ -222,11 +281,12 @@ class MainWindow(QMainWindow):
         self.select_files_button.setEnabled(bool(self.exiftool_path))
 
     def _populate_metadata_table(self, records: list[MetadataFile]) -> None:
-        """Group files by format and prepare a separate table for each group."""
+        """Group files according to the selected policy and prepare their tables."""
+        self.metadata_records = list(records)
         grouped_records: dict[str, list[MetadataFile]] = {}
-        for record in records:
-            category = metadata_category(record.path)
-            grouped_records.setdefault(category, []).append(record)
+        for record in self.metadata_records:
+            group_name = metadata_group(record.path, self.grouping_policy)
+            grouped_records.setdefault(group_name, []).append(record)
 
         previous_groups = self.metadata_groups
         self.metadata_groups = {}
@@ -282,6 +342,21 @@ class MainWindow(QMainWindow):
         else:
             self.column_filter_button.setEnabled(False)
             self._render_metadata_table()
+
+    def _open_settings(self) -> None:
+        """Show settings and apply the grouping policy when accepted."""
+        dialog = SettingsDialog(self.grouping_policy, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        policy = dialog.grouping_policy
+        if policy is self.grouping_policy:
+            return
+
+        self.grouping_policy = policy
+        self.settings.setValue("grouping_policy", policy.value)
+        if self.metadata_records:
+            self._populate_metadata_table(self.metadata_records)
 
     def _on_category_changed(self, index: int) -> None:
         """Switch the table to the selected file-type group."""

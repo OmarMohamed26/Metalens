@@ -1,6 +1,7 @@
 """Tests for the application window and ExifTool setup guidance."""
 
-from PySide6.QtCore import Qt
+import pytest
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -14,12 +15,24 @@ from pytestqt.qtbot import QtBot
 from metalens import app
 from metalens.column_filter import ColumnFilterDialog
 from metalens.exiftool import find_exiftool, installation_instructions
-from metalens.metadata import MetadataFile
+from metalens.metadata import GroupingPolicy, MetadataFile
+from metalens.settings_dialog import SettingsDialog
 
 
 def _required_item(item: QTableWidgetItem | None) -> QTableWidgetItem:
     assert item is not None
     return item
+
+
+@pytest.fixture(autouse=True)
+def isolate_settings(monkeypatch, tmp_path) -> None:
+    def create_settings(*_args: object, **_kwargs: object) -> QSettings:
+        return QSettings(
+            str(tmp_path / "metalens.ini"),
+            QSettings.Format.IniFormat,
+        )
+
+    monkeypatch.setattr(app, "QSettings", create_settings)
 
 
 def test_finds_exiftool_on_path(monkeypatch) -> None:
@@ -57,6 +70,23 @@ def test_main_window_shows_install_help_when_exiftool_is_missing(
     assert window.tabs.tabPosition() == QTabWidget.TabPosition.West
     assert window.tabs.tabText(0) == ""
     assert window.tabs.tabToolTip(0) == "View & Compare"
+    assert window.tabs.tabBar().isHidden()
+    settings_item = window.activity_layout.itemAt(window.activity_layout.count() - 1)
+    assert settings_item is not None
+    assert settings_item.widget() is window.settings_button
+
+
+def test_settings_dialog_edits_grouping_policy(qtbot: QtBot) -> None:
+    dialog = SettingsDialog(GroupingPolicy.FILE_TYPE)
+    qtbot.addWidget(dialog)
+
+    assert dialog.windowTitle() == "Settings"
+    assert dialog.file_type_option.isChecked()
+    assert dialog.grouping_policy is GroupingPolicy.FILE_TYPE
+
+    dialog.extension_option.setChecked(True)
+
+    assert dialog.grouping_policy is GroupingPolicy.EXTENSION
 
 
 def test_install_help_button_displays_platform_guidance(
@@ -84,7 +114,7 @@ def test_install_help_button_displays_platform_guidance(
     assert "Install using the package manager." in shown_messages[0][2]
 
 
-def test_main_window_shows_detected_exiftool_path(
+def test_main_window_hides_detected_exiftool_path(
     qtbot: QtBot,
     monkeypatch,
 ) -> None:
@@ -92,7 +122,8 @@ def test_main_window_shows_detected_exiftool_path(
     window = app.MainWindow()
     qtbot.addWidget(window)
 
-    assert "/usr/bin/exiftool" in window.status_label.text()
+    assert window.status_label.text() == "Choose files to compare."
+    assert "/usr/bin/exiftool" not in window.status_label.text()
     assert window.installation_button.isHidden()
 
 
@@ -216,6 +247,44 @@ def test_mixed_file_types_get_separate_metadata_groups(
         _required_item(window.metadata_table.horizontalHeaderItem(1)).text()
         == "Page Count"
     )
+
+
+def test_grouping_policy_persists_and_regroups_loaded_files(
+    qtbot: QtBot,
+    monkeypatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    settings_path = tmp_path / "preferences.ini"
+    settings = QSettings(str(settings_path), QSettings.Format.IniFormat)
+    window = app.MainWindow(settings=settings)
+    qtbot.addWidget(window)
+    records = [
+        MetadataFile(path="/photos/one.jpg", tags={"EXIF:Make": "Canon"}),
+        MetadataFile(path="/photos/two.png", tags={"PNG:BitDepth": 8}),
+        MetadataFile(path="/documents/README", tags={"TXT:Title": "Read me"}),
+    ]
+
+    window._populate_metadata_table(records)
+    assert set(window.metadata_groups) == {"Images", "Other (no extension)"}
+
+    def select_extension(dialog: SettingsDialog) -> QDialog.DialogCode:
+        dialog.extension_option.setChecked(True)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(SettingsDialog, "exec", select_extension)
+    window.settings_button.click()
+
+    assert set(window.metadata_groups) == {".jpg", ".png", "No extension"}
+    assert window.grouping_policy is GroupingPolicy.EXTENSION
+    assert settings.value("grouping_policy") == GroupingPolicy.EXTENSION.value
+
+    reopened = app.MainWindow(
+        settings=QSettings(str(settings_path), QSettings.Format.IniFormat)
+    )
+    qtbot.addWidget(reopened)
+    assert reopened.grouping_policy is GroupingPolicy.EXTENSION
+    assert reopened.settings_button.accessibleName() == "Settings"
 
 
 def test_column_selection_is_preserved_and_new_tags_are_shown(
