@@ -58,6 +58,7 @@ from metalens.table_filter import (
 )
 from metalens.theme import (
     ThemeMode,
+    application_icon,
     apply_theme,
     difference_value_brushes,
     metadata_icon,
@@ -84,6 +85,7 @@ class MainWindow(QMainWindow):
     def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
         self.setWindowTitle("Metalens")
+        self.setWindowIcon(application_icon())
         self.resize(1100, 650)
 
         self.settings = (
@@ -1200,9 +1202,23 @@ class MainWindow(QMainWindow):
         )
 
 
+def _configure_application(application: QApplication) -> None:
+    """Set the operating-system identity and icon for Metalens."""
+    application.setApplicationName("Metalens")
+    application.setApplicationDisplayName("Metalens")
+    application.setOrganizationName("Metalens")
+    application.setDesktopFileName("metalens")
+    application.setWindowIcon(application_icon())
+
+
 def main() -> int:
     """Create and run the Metalens application."""
-    app = QApplication.instance() or QApplication(sys.argv)
+    application = QApplication.instance()
+    if application is None:
+        application = QApplication(sys.argv)
+    elif not isinstance(application, QApplication):
+        raise RuntimeError("Metalens requires a QApplication instance.")
+    _configure_application(application)
     window = MainWindow()
     window.show()
-    return app.exec()
+    return application.exec()

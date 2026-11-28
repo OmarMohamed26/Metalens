@@ -76,6 +76,7 @@ def test_main_window_shows_install_help_when_exiftool_is_missing(
     qtbot.addWidget(window)
 
     assert window.windowTitle() == "Metalens"
+    assert not window.windowIcon().isNull()
     assert "not found" in window.status_label.text()
     assert not window.installation_button.isHidden()
     assert not window.column_filter_button.isEnabled()
@@ -89,6 +90,19 @@ def test_main_window_shows_install_help_when_exiftool_is_missing(
     settings_item = window.activity_layout.itemAt(window.activity_layout.count() - 1)
     assert settings_item is not None
     assert settings_item.widget() is window.settings_button
+
+
+def test_application_uses_metalens_identity_and_icon(qtbot: QtBot) -> None:
+    application = QApplication.instance()
+    assert isinstance(application, QApplication)
+
+    app._configure_application(application)
+
+    assert application.applicationName() == "Metalens"
+    assert application.applicationDisplayName() == "Metalens"
+    assert application.organizationName() == "Metalens"
+    assert application.desktopFileName() == "metalens"
+    assert not application.windowIcon().isNull()
 
 
 def test_settings_dialog_edits_grouping_policy(qtbot: QtBot) -> None:

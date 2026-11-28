@@ -5,9 +5,10 @@ widgets; keep literal colors and component styling centralized here.
 """
 
 from enum import Enum
+from importlib.resources import files
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QApplication
 
 
@@ -155,6 +156,15 @@ _DARK_COLORS = {
     QPalette.ColorRole.Mid: "#3b414d",
     QPalette.ColorRole.Shadow: "#090a0d",
 }
+
+
+def application_icon() -> QIcon:
+    """Load the bundled Metalens application icon."""
+    icon_path = files("metalens").joinpath("assets").joinpath("metalens.svg")
+    icon = QIcon(str(icon_path))
+    if icon.isNull():
+        raise RuntimeError(f"Unable to load application icon: {icon_path}")
+    return icon
 
 
 def palette_for_mode(mode: ThemeMode, base_palette: QPalette) -> QPalette:

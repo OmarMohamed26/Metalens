@@ -31,6 +31,8 @@ categories or individual extensions. The selected grouping policy is saved too.
 UI colors and component styles are centralized in
 [`theme.py`](./src/metalens/theme.py); use its palette roles and shared component
 styles when adding controls rather than introducing widget-specific colors.
+The application and window are identified as **Metalens** and use the bundled
+Metalens icon. The empty-state icon adapts to the active theme.
 
 Each table automatically includes its available metadata tags while hiding the
 duplicate filename, ExifTool version, file permissions, and extension-derived
