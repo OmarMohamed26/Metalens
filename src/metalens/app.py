@@ -5,10 +5,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QProcess, QSettings, QSize, Qt
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QBrush, QColor, QFont, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -118,6 +119,12 @@ class MainWindow(QMainWindow):
             "Remove selected files from the comparison."
         )
         self.remove_selected_button.clicked.connect(self._remove_selected_files)
+        self.highlight_differences_checkbox = QCheckBox("Highlight differences")
+        self.highlight_differences_checkbox.setChecked(True)
+        self.highlight_differences_checkbox.setEnabled(False)
+        self.highlight_differences_checkbox.toggled.connect(
+            self._apply_difference_highlighting
+        )
         self.category_selector = QComboBox()
         self.category_selector.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToContents
@@ -187,6 +194,7 @@ class MainWindow(QMainWindow):
         buttons.addWidget(self.import_button)
         buttons.addWidget(self.export_button)
         buttons.addWidget(self.remove_selected_button)
+        buttons.addWidget(self.highlight_differences_checkbox)
         buttons.addWidget(QLabel("File group:"))
         buttons.addWidget(self.category_selector)
         buttons.addWidget(self.column_filter_button)
@@ -426,6 +434,7 @@ class MainWindow(QMainWindow):
         """Group files according to the selected policy and prepare their tables."""
         self.metadata_records = list(records)
         self.export_button.setEnabled(bool(records))
+        self.highlight_differences_checkbox.setEnabled(bool(records))
         grouped_records: dict[str, list[MetadataFile]] = {}
         for record in self.metadata_records:
             group_name = metadata_group(record.path, self.grouping_policy)
@@ -875,9 +884,61 @@ class MainWindow(QMainWindow):
                     self.metadata_table.sortItems(sort_index, group.sort_order)
                 else:
                     header.set_sort_state(None, group.sort_order)
+            self._apply_difference_highlighting()
             self._refresh_active_filters()
         finally:
             self._rendering_metadata_table = False
+
+    def _apply_difference_highlighting(self, _enabled: bool = False) -> None:
+        """Color metadata values so matching values share a color."""
+        group = self.metadata_groups.get(self.active_metadata_group or "")
+        if group is None:
+            return
+
+        base_color = self.metadata_table.palette().color(QPalette.ColorRole.Base)
+        light_theme = base_color.lightness() >= 128
+        saturation, brightness = (55, 255) if light_theme else (180, 110)
+        text_color = QColor(32, 32, 32) if light_theme else QColor(255, 255, 255)
+        text_brush = QBrush(text_color)
+
+        for column_index, tag in enumerate(self.displayed_metadata_columns):
+            if tag is None:
+                continue
+
+            distinct_values = list(
+                dict.fromkeys(
+                    format_metadata_value(record.tags.get(tag))
+                    for record in group.records
+                )
+            )
+            value_brushes: dict[str, QBrush] = {}
+            if (
+                self.highlight_differences_checkbox.isChecked()
+                and len(distinct_values) > 1
+            ):
+                value_brushes = {
+                    value: QBrush(
+                        QColor.fromHsv(
+                            round(index * 137.508) % 360,
+                            saturation,
+                            brightness,
+                        )
+                    )
+                    for index, value in enumerate(distinct_values)
+                }
+
+            for row in range(self.metadata_table.rowCount()):
+                item = self.metadata_table.item(row, column_index)
+                if item is not None:
+                    record = self._record_for_table_row(row)
+                    value = (
+                        format_metadata_value(record.tags.get(tag))
+                        if record is not None
+                        else ""
+                    )
+                    brush = value_brushes.get(value)
+                    item.setBackground(brush if brush is not None else QBrush())
+                    item.setForeground(text_brush if brush is not None else QBrush())
 
     def _reset_header_order(self) -> None:
         """Put existing sections in logical order before rebuilding the table."""

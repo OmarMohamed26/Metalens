@@ -10,6 +10,9 @@ sparse comparisons. File-type categories and extensions are configured in
 extensions are grouped separately.
 Choose more files to append them to the comparison. Select one or more table
 rows and choose **Remove selected** to remove those files.
+The **Highlight differences** option assigns colors to distinct values in
+metadata columns that differ within the active file group. Matching values share
+a color; turn it off to remove the colors.
 Use **Import…** to append metadata from JSON or CSV exports. **Export…** opens a
 save dialog where you can choose JSON or CSV for the full comparison. JSON
 preserves value types; CSV imports values as text.

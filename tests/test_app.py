@@ -195,6 +195,60 @@ def test_metadata_table_compares_tags_across_files(
     assert window.column_filter_button.isEnabled()
 
 
+def test_difference_highlighting_groups_matching_values_by_color(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window._populate_metadata_table(
+        [
+            MetadataFile(
+                path="/photos/first.jpg",
+                tags={"EXIF:Make": "Canon", "EXIF:ISO": 100},
+            ),
+            MetadataFile(
+                path="/photos/second.jpg",
+                tags={"EXIF:Make": "Canon", "EXIF:ISO": 200},
+            ),
+            MetadataFile(
+                path="/photos/third.jpg",
+                tags={"EXIF:Make": "Nikon", "EXIF:ISO": 100},
+            ),
+        ]
+    )
+
+    make_column = window.displayed_metadata_columns.index("EXIF:Make")
+    iso_column = window.displayed_metadata_columns.index("EXIF:ISO")
+    assert window.highlight_differences_checkbox.isChecked()
+    assert window.highlight_differences_checkbox.isEnabled()
+    make_colors = [
+        _required_item(window.metadata_table.item(row, make_column))
+        .background()
+        .color()
+        for row in range(3)
+    ]
+    iso_colors = [
+        _required_item(window.metadata_table.item(row, iso_column)).background().color()
+        for row in range(3)
+    ]
+    assert make_colors[0] == make_colors[1]
+    assert make_colors[0] != make_colors[2]
+    assert iso_colors[0] == iso_colors[2]
+    assert iso_colors[0] != iso_colors[1]
+
+    window.highlight_differences_checkbox.setChecked(False)
+
+    for row in range(3):
+        assert (
+            _required_item(window.metadata_table.item(row, iso_column))
+            .background()
+            .style()
+            == Qt.BrushStyle.NoBrush
+        )
+
+
 @pytest.mark.parametrize("suffix", [".json", ".csv"])
 def test_import_button_appends_metadata_without_exiftool(
     qtbot: QtBot,
