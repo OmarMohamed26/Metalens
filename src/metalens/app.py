@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -34,7 +35,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Metalens - Metadata comparison")
+        self.setWindowTitle("Metalens")
         self.resize(1100, 650)
 
         self.exiftool_path = find_exiftool()
@@ -58,9 +59,11 @@ class MainWindow(QMainWindow):
         self.metadata_table.setSelectionBehavior(
             QTableWidget.SelectionBehavior.SelectRows
         )
-        self.metadata_table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Interactive
-        )
+        header = self.metadata_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setMinimumSectionSize(100)
+        header.setMaximumSectionSize(260)
+        header.setSectionsMovable(False)
         self.metadata_table.verticalHeader().hide()
 
         buttons = QHBoxLayout()
@@ -74,9 +77,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.progress_bar)
         layout.addWidget(self.metadata_table)
 
-        central_widget = QWidget()
-        central_widget.setLayout(layout)
-        self.setCentralWidget(central_widget)
+        compare_tab = QWidget()
+        compare_tab.setLayout(layout)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.addTab(compare_tab, "View & Compare")
+        self.setCentralWidget(self.tabs)
 
         self.process = QProcess(self)
         self.process.finished.connect(self._on_process_finished)
@@ -178,7 +184,7 @@ class MainWindow(QMainWindow):
                     item.setToolTip(value)
                     self.metadata_table.setItem(row, column_index, item)
 
-        self.metadata_table.resizeColumnToContents(0)
+        self.metadata_table.resizeColumnsToContents()
 
     def _show_installation_help(self) -> None:
         """Explain how to install ExifTool on the current operating system."""

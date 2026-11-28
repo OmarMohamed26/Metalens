@@ -4,6 +4,16 @@ import json
 from dataclasses import dataclass
 
 
+HIDDEN_METADATA_NAMES = frozenset(
+    {
+        "ExifToolVersion",
+        "FileName",
+        "FilePermissions",
+        "FileTypeExtension",
+    }
+)
+
+
 @dataclass(frozen=True)
 class MetadataFile:
     """Metadata values extracted from a single file."""
@@ -38,8 +48,15 @@ def parse_metadata_json(output: bytes) -> list[MetadataFile]:
 
 
 def metadata_columns(records: list[MetadataFile]) -> list[str]:
-    """Return the sorted union of metadata tags present in the records."""
-    return sorted({tag for record in records for tag in record.tags})
+    """Return visible metadata tags shared across the selected files."""
+    return sorted(
+        {
+            tag
+            for record in records
+            for tag in record.tags
+            if tag.rsplit(":", maxsplit=1)[-1] not in HIDDEN_METADATA_NAMES
+        }
+    )
 
 
 def format_metadata_value(value: object) -> str:

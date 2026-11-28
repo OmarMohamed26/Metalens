@@ -32,6 +32,22 @@ def test_metadata_columns_are_union_of_all_file_tags() -> None:
     assert metadata_columns(records) == ["EXIF:Make", "EXIF:Model"]
 
 
+def test_metadata_columns_hide_version_and_system_file_details() -> None:
+    record = MetadataFile(
+        path="one.jpg",
+        tags={
+            "ExifTool:ExifToolVersion": "13.42",
+            "File:FileName": "one.jpg",
+            "File:FilePermissions": "rw-r--r--",
+            "File:FileType": "JPEG",
+            "File:FileTypeExtension": "jpg",
+            "EXIF:Make": "Canon",
+        },
+    )
+
+    assert metadata_columns([record]) == ["EXIF:Make", "File:FileType"]
+
+
 def test_rejects_invalid_exiftool_json() -> None:
     with pytest.raises(ValueError, match="invalid JSON"):
         parse_metadata_json(b"not json")

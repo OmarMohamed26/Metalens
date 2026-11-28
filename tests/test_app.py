@@ -1,6 +1,6 @@
 """Tests for the application window and ExifTool setup guidance."""
 
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QHeaderView, QMessageBox
 from pytestqt.qtbot import QtBot
 
 from metalens import app
@@ -36,9 +36,10 @@ def test_main_window_shows_install_help_when_exiftool_is_missing(
     window = app.MainWindow()
     qtbot.addWidget(window)
 
-    assert window.windowTitle() == "Metalens - Metadata comparison"
+    assert window.windowTitle() == "Metalens"
     assert "not found" in window.status_label.text()
     assert not window.installation_button.isHidden()
+    assert window.tabs.tabText(0) == "View & Compare"
 
 
 def test_install_help_button_displays_platform_guidance(
@@ -90,7 +91,15 @@ def test_metadata_table_compares_tags_across_files(
         [
             MetadataFile(
                 path="/photos/first.jpg",
-                tags={"EXIF:Make": "Canon", "EXIF:ISO": 100},
+                tags={
+                    "EXIF:Make": "Canon",
+                    "EXIF:ISO": 100,
+                    "File:FileName": "first.jpg",
+                    "File:FileType": "JPEG",
+                    "File:FileTypeExtension": "jpg",
+                    "File:FilePermissions": "rw-r--r--",
+                    "ExifTool:ExifToolVersion": "13.42",
+                },
             ),
             MetadataFile(
                 path="/photos/second.jpg",
@@ -101,14 +110,18 @@ def test_metadata_table_compares_tags_across_files(
     table = window.metadata_table
 
     assert table.rowCount() == 2
-    assert table.columnCount() == 4
-    assert [table.horizontalHeaderItem(i).text() for i in range(4)] == [
+    assert table.columnCount() == 5
+    assert [table.horizontalHeaderItem(i).text() for i in range(5)] == [
         "File",
         "EXIF:ISO",
         "EXIF:Make",
         "EXIF:Model",
+        "File:FileType",
     ]
     assert table.item(0, 0).text() == "first.jpg"
     assert table.item(0, 1).text() == "100"
     assert table.item(1, 2).text() == "Nikon"
     assert table.item(0, 3) is None
+    assert table.horizontalHeader().sectionResizeMode(0) == (
+        QHeaderView.ResizeMode.ResizeToContents
+    )
