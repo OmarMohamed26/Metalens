@@ -92,6 +92,7 @@ class MainWindow(QMainWindow):
         self.active_metadata_group: str | None = None
         self.displayed_metadata_columns: list[str | None] = []
         self._records_by_id: dict[int, MetadataFile] = {}
+        self._column_widths: dict[str | None, int] = {}
         self._rendering_metadata_table = False
         self._extraction_running = False
 
@@ -152,6 +153,7 @@ class MainWindow(QMainWindow):
         header.setResizeContentsPrecision(-1)
         header.setSectionsMovable(True)
         header.setFirstSectionMovable(True)
+        header.sectionResized.connect(self._remember_column_width)
         header.sectionMoved.connect(self._remember_column_order)
         self.metadata_table.verticalHeader().hide()
 
@@ -768,6 +770,10 @@ class MainWindow(QMainWindow):
                     self.metadata_table.setItem(row, column_index, item)
 
             self.metadata_table.resizeColumnsToContents()
+            for logical_index, column in enumerate(displayed_columns):
+                width = self._column_widths.get(column)
+                if width is not None:
+                    self.metadata_table.setColumnWidth(logical_index, width)
             header = self.metadata_table.horizontalHeader()
             if isinstance(header, FilterableHeaderView):
                 if (
@@ -822,6 +828,20 @@ class MainWindow(QMainWindow):
             if tag not in visible_columns
         ]
         self.metadata_groups[active_group].column_order = visible_order + hidden_order
+
+    def _remember_column_width(
+        self,
+        logical_index: int,
+        _old_size: int,
+        new_size: int,
+    ) -> None:
+        """Preserve user-adjusted widths by metadata column across groups."""
+        if self._rendering_metadata_table or not 0 <= logical_index < len(
+            self.displayed_metadata_columns
+        ):
+            return
+        column = self.displayed_metadata_columns[logical_index]
+        self._column_widths[column] = new_size
 
     def _show_column_filter(self) -> None:
         """Let the user choose which available metadata tags to display."""

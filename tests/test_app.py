@@ -701,6 +701,30 @@ def test_category_selector_sizes_to_its_category_labels(
     assert window.category_selector.view().minimumWidth() >= label_width
 
 
+def test_file_name_column_width_is_preserved_between_groups(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+    window._populate_metadata_table(
+        [
+            MetadataFile(path="/documents/report.pdf", tags={"PDF:Pages": 5}),
+            MetadataFile(path="/photos/image.jpg", tags={"EXIF:Make": "Canon"}),
+        ]
+    )
+    file_column = window.displayed_metadata_columns.index(None)
+    window.metadata_table.setColumnWidth(file_column, 320)
+
+    window.category_selector.setCurrentIndex(
+        window.category_selector.findData("Images")
+    )
+
+    file_column = window.displayed_metadata_columns.index(None)
+    assert window.metadata_table.columnWidth(file_column) == 320
+
+
 def test_column_filter_button_applies_accepted_selection(
     qtbot: QtBot,
     monkeypatch,

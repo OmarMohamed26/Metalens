@@ -53,3 +53,25 @@ def test_filter_header_emits_only_when_dropdown_area_is_clicked(
 
     assert len(requested) == 1
     assert requested[0][0] == 0
+
+    original_width = header.sectionSize(0)
+    resize_start = header.sectionViewportPosition(0) + original_width - 1
+    resize_end = resize_start - 14
+    qtbot.mousePress(
+        header.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=QPoint(resize_start, header.height() // 2),
+    )
+    qtbot.mouseMove(
+        header.viewport(),
+        pos=QPoint(resize_end, header.height() // 2),
+        delay=10,
+    )
+    qtbot.mouseRelease(
+        header.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=QPoint(resize_end, header.height() // 2),
+    )
+
+    assert header.sectionSize(0) < original_width
+    assert len(requested) == 1

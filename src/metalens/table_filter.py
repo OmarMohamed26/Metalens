@@ -63,7 +63,7 @@ class FilterableHeaderView(QHeaderView):
         )
         self._draw_triangle(
             painter,
-            QPoint(rect.right() - 11, rect.center().y()),
+            QPoint(rect.right() - 16, rect.center().y()),
             downward=True,
             color=filter_color,
         )
@@ -71,7 +71,7 @@ class FilterableHeaderView(QHeaderView):
             sort_color = self.palette().color(QPalette.ColorRole.Highlight)
             self._draw_triangle(
                 painter,
-                QPoint(rect.right() - 27, rect.center().y()),
+                QPoint(rect.right() - 36, rect.center().y()),
                 downward=self.sort_order == Qt.SortOrder.DescendingOrder,
                 color=sort_color,
             )
@@ -84,7 +84,9 @@ class FilterableHeaderView(QHeaderView):
             if logical_index >= 0:
                 section_start = self.sectionViewportPosition(logical_index)
                 section_width = self.sectionSize(logical_index)
-                if position.x() >= section_start + section_width - 22:
+                filter_left = section_start + section_width - 25
+                resize_edge = section_start + section_width - 7
+                if filter_left <= position.x() < resize_edge:
                     global_position = self.viewport().mapToGlobal(position)
                     self.filter_requested.emit(logical_index, global_position)
                     event.accept()
