@@ -1,16 +1,77 @@
-"""Smoke tests for the initial application window."""
+"""Tests for the application window and ExifTool setup guidance."""
 
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QMessageBox
 from pytestqt.qtbot import QtBot
 
-from metalens.app import MainWindow
+from metalens import app
+from metalens.exiftool import find_exiftool, installation_instructions
 
 
-def test_main_window_displays_project_placeholder(qtbot: QtBot) -> None:
-    window = MainWindow()
+def test_finds_exiftool_on_path(monkeypatch) -> None:
+    monkeypatch.setattr("metalens.exiftool.shutil.which", lambda _: "/usr/bin/exiftool")
+
+    assert find_exiftool() == "/usr/bin/exiftool"
+
+
+def test_returns_none_when_exiftool_is_missing(monkeypatch) -> None:
+    monkeypatch.setattr("metalens.exiftool.shutil.which", lambda _: None)
+
+    assert find_exiftool() is None
+
+
+def test_installation_instructions_cover_supported_desktops() -> None:
+    assert "exiftool(-k).exe" in installation_instructions("Windows")
+    assert "brew install exiftool" in installation_instructions("Darwin")
+    linux_instructions = installation_instructions("Linux")
+    assert "libimage-exiftool-perl" in linux_instructions
+    assert "dnf install perl-Image-ExifTool" in linux_instructions
+
+
+def test_main_window_shows_install_help_when_exiftool_is_missing(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: None)
+    window = app.MainWindow()
     qtbot.addWidget(window)
-    label = window.centralWidget()
 
     assert window.windowTitle() == "Metalens"
-    assert isinstance(label, QLabel)
-    assert label.text() == "ExifTool metadata viewer is ready."
+    assert "not found" in window.status_label.text()
+    assert not window.installation_button.isHidden()
+
+
+def test_install_help_button_displays_platform_guidance(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: None)
+    monkeypatch.setattr(
+        app,
+        "installation_instructions",
+        lambda: "Install using the package manager.",
+    )
+    shown_messages = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda *args: shown_messages.append(args),
+    )
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+
+    window.installation_button.click()
+
+    assert len(shown_messages) == 1
+    assert "Install using the package manager." in shown_messages[0][2]
+
+
+def test_main_window_shows_detected_exiftool_path(
+    qtbot: QtBot,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "find_exiftool", lambda: "/usr/bin/exiftool")
+    window = app.MainWindow()
+    qtbot.addWidget(window)
+
+    assert "/usr/bin/exiftool" in window.status_label.text()
+    assert window.installation_button.isHidden()

@@ -1,16 +1,19 @@
 # Metalens
 
 A cross-platform desktop interface for inspecting image metadata with ExifTool.
-The initial project setup includes a minimal PySide6 window; metadata extraction
-will be added in a later step.
+The application currently checks for ExifTool when it starts and provides
+operating-system-specific installation guidance if it is missing. Metadata
+extraction will be added in a later step.
 
 ## Requirements
 
 - Python 3.10 or newer
 - [uv](https://docs.astral.sh/uv/) for project setup and development
 
-ExifTool is not required by this initial scaffold. The application will check
-for it when ExifTool integration is added.
+ExifTool is a separate command-line program. Install it and make sure the
+`exiftool` command is available on your `PATH`; Metalens will display its path
+when detected. If it is missing, choose **How to install ExifTool** in the app
+for platform-specific guidance.
 
 ## Set up
 
