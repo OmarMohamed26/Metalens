@@ -52,34 +52,19 @@ ExifTool is a separate command-line program. Install it and make sure the
 when detected. If it is missing, choose **How to install ExifTool** in the app
 for platform-specific guidance.
 
+### Installing ExifTool
+
+- **Windows:** Download the Windows executable from [exiftool.org](https://exiftool.org), rename `exiftool(-k).exe` to `exiftool.exe`, and add its folder to your system `PATH` (or configure the binary path in MetaLens Settings).
+- **macOS:** `brew install exiftool`
+- **Linux (Debian/Ubuntu):** `sudo apt install libimage-exiftool-perl`
+
+### Backup & Recovery Behavior
+
+- **Default Backups:** MetaLens does **not** pass `-overwrite_original`. By default, ExifTool edits files in place and creates a backup copy named `<filename>_original` in the same directory for every modified file.
+- **No Built-in Undo:** MetaLens does not implement an automated rollback or undo button. To manually restore a file after an edit, delete the modified file and rename `<filename>_original` back to `<filename>`.
+- **Privacy Note on Backups:** Because `_original` files are exact pre-edit copies, they still retain sensitive metadata (such as GPS coordinates or camera serial numbers) that was scrubbed from the edited file. Delete `_original` backups once you have verified the results.
+
 ## Set up
 
 ```shell
 uv sync
-```
-
-## Run
-
-```shell
-uv run metalens
-```
-
-## Test
-
-```shell
-uv run pytest
-```
-
-On headless Linux machines, run Qt tests with the offscreen platform:
-
-```shell
-QT_QPA_PLATFORM=offscreen uv run pytest
-```
-
-## Code quality
-
-```shell
-uv run ruff check .
-uv run ruff format --check .
-uv run pyright
-```
