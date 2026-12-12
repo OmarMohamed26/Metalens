@@ -60,9 +60,9 @@ for platform-specific guidance.
 
 ### Backup & Recovery Behavior
 
-- **Default Backups:** MetaLens does **not** pass `-overwrite_original`. By default, ExifTool edits files in place and creates a backup copy named `<filename>_original` in the same directory for every modified file.
-- **No Built-in Undo:** MetaLens does not implement an automated rollback or undo button. To manually restore a file after an edit, delete the modified file and rename `<filename>_original` back to `<filename>`.
-- **Privacy Note on Backups:** Because `_original` files are exact pre-edit copies, they still retain sensitive metadata (such as GPS coordinates or camera serial numbers) that was scrubbed from the edited file. Delete `_original` backups once you have verified the results.
+- **Default Backups:** MetaLens does **not** pass `-overwrite_original`. ExifTool keeps the original as `<filename>_original` in the same directory. An existing backup is not overwritten, so it may be older than your latest edit.
+- **No Built-in Undo:** To recover, copy the backup into a separate folder, rename that copy to the original filename, and check it before replacing anything. Keep both files until verified.
+- **Privacy Note on Backups:** `_original` files are exact pre-edit copies. They still retain sensitive metadata (such as GPS coordinates or camera serial numbers) removed from the edited file. Store or delete backups according to your privacy needs after confirming the edited files.
 
 ## Set up
 

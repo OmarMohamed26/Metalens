@@ -1,5 +1,6 @@
 """Application entry point and metadata comparison window."""
 
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -178,9 +179,13 @@ class MainWindow(QMainWindow):
         )
         self.category_selector.setEnabled(False)
         self.category_selector.currentIndexChanged.connect(self._on_category_changed)
-        self.column_filter_button = QPushButton("Choose columns…")
+        self.column_filter_button = QPushButton("Choose columns to show…")
+        self.column_filter_button.setToolTip("Choose which metadata fields appear in the comparison table.")
         self.column_filter_button.setEnabled(False)
         self.column_filter_button.clicked.connect(self._show_column_filter)
+        self.return_to_file_button = QPushButton("Return to first columns")
+        self.return_to_file_button.setToolTip("Scroll the table back to the file names and first metadata columns.")
+        self.return_to_file_button.clicked.connect(lambda: self.metadata_table.horizontalScrollBar().setValue(0))
         self.installation_button = QPushButton("How to install ExifTool")
         self.installation_button.clicked.connect(self._show_installation_help)
 
@@ -214,7 +219,7 @@ class MainWindow(QMainWindow):
         header.setMinimumSectionSize(100)
         header.setResizeContentsPrecision(-1)
         header.setSectionsMovable(True)
-        header.setFirstSectionMovable(True)
+        header.setFirstSectionMovable(False)
         header.sectionResized.connect(self._remember_column_width)
         header.sectionMoved.connect(self._remember_column_order)
         self.metadata_table.verticalHeader().hide()
@@ -232,7 +237,8 @@ class MainWindow(QMainWindow):
         preview_layout.setContentsMargins(10, 8, 10, 10)
         preview_layout.setSpacing(8)
         preview_header = QHBoxLayout()
-        preview_title = QLabel("Preview")
+        self.preview_title = QLabel("Preview")
+        preview_title = self.preview_title
         preview_title_font = QFont(preview_title.font())
         preview_title_font.setBold(True)
         preview_title.setFont(preview_title_font)
@@ -277,22 +283,56 @@ class MainWindow(QMainWindow):
         header.addLayout(heading)
         header.addStretch()
         header.addWidget(self.select_files_button)
-        header.addWidget(self.batch_edit_button)
         header.addWidget(self.import_button)
         header.addWidget(self.export_button)
 
         controls_frame = QFrame()
         controls_frame.setObjectName("controlTray")
         controls_frame.setFrameShape(QFrame.Shape.StyledPanel)
-        controls = QHBoxLayout(controls_frame)
+        controls = QVBoxLayout(controls_frame)
         controls.setContentsMargins(10, 6, 10, 6)
-        controls.addWidget(self.remove_selected_button)
-        controls.addWidget(self.highlight_differences_checkbox)
-        controls.addWidget(QLabel("File group"))
-        controls.addWidget(self.category_selector, 1)
-        controls.addWidget(self.column_filter_button)
-        controls.addWidget(self.installation_button)
-        controls.addStretch()
+        compare_tools = QHBoxLayout()
+        compare_tools.setSpacing(18)
+        highlight_box = QVBoxLayout()
+        highlight_box.setSpacing(0)
+        highlight_box.addWidget(self.highlight_differences_checkbox)
+        self.difference_scope_label = QLabel(
+            "Colors cells whose values differ between the files in this file group."
+        )
+        self.difference_scope_label.setWordWrap(True)
+        self.difference_scope_label.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        highlight_box.addWidget(self.difference_scope_label)
+        compare_tools.addLayout(highlight_box, 2)
+        group_box = QVBoxLayout()
+        group_box.setSpacing(0)
+        group_row = QHBoxLayout()
+        group_row.addWidget(QLabel("File group"))
+        group_row.addWidget(self.category_selector, 1)
+        group_box.addLayout(group_row)
+        group_help = QLabel("Files are grouped by type so tables stay comparable.")
+        group_help.setWordWrap(True)
+        group_help.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        group_box.addWidget(group_help)
+        compare_tools.addLayout(group_box, 2)
+        controls.addLayout(compare_tools)
+        table_tools = QHBoxLayout()
+        table_tools.setSpacing(18)
+        columns_box = QVBoxLayout()
+        columns_box.setSpacing(0)
+        columns_row = QHBoxLayout()
+        columns_row.addWidget(self.column_filter_button)
+        columns_row.addWidget(self.return_to_file_button)
+        columns_row.addStretch()
+        columns_box.addLayout(columns_row)
+        self.column_help_label = QLabel(
+            "Choose which metadata fields appear as columns. Sort or filter from a column header's drop-down."
+        )
+        self.column_help_label.setWordWrap(True)
+        self.column_help_label.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        columns_box.addWidget(self.column_help_label)
+        table_tools.addLayout(columns_box, 1)
+        table_tools.addWidget(self.installation_button)
+        controls.addLayout(table_tools)
 
         divider = QFrame()
         divider.setFrameShape(QFrame.Shape.HLine)
@@ -304,8 +344,46 @@ class MainWindow(QMainWindow):
         layout.addLayout(header)
         layout.addWidget(divider)
         layout.addWidget(controls_frame)
+        self.difference_legend = QLabel()
+        self.difference_legend.setWordWrap(True)
+        self.difference_legend.setTextFormat(Qt.TextFormat.PlainText)
+        self.difference_legend.setAccessibleName("Difference highlighting legend")
+        self.difference_legend.hide()
+        layout.addWidget(self.difference_legend)
+        self.preview_hint = QLabel()
+        self.preview_hint.setWordWrap(True)
+        self.preview_hint.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        self.preview_hint.setAccessibleName("Preview hint")
+        self.preview_hint.hide()
+        layout.addWidget(self.preview_hint)
         layout.addWidget(self.status_label)
         layout.addWidget(self.progress_bar)
+
+        # Persistent action area directly above the file list.
+        self.action_bar = QFrame()
+        self.action_bar.setObjectName("actionBar")
+        self.action_bar.setFrameShape(QFrame.Shape.StyledPanel)
+        action_layout = QHBoxLayout(self.action_bar)
+        action_layout.setContentsMargins(12, 8, 12, 8)
+        action_text = QVBoxLayout()
+        action_text.setSpacing(0)
+        self.selection_summary_label = QLabel("No files loaded yet")
+        summary_font = QFont(self.selection_summary_label.font())
+        summary_font.setBold(True)
+        self.selection_summary_label.setFont(summary_font)
+        self.selection_summary_label.setAccessibleName("Selection summary")
+        self.batch_hint_label = QLabel(
+            "Batch edit: set copyright, shift dates, or remove GPS data. You preview every change before anything is written."
+        )
+        self.batch_hint_label.setWordWrap(True)
+        self.batch_hint_label.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        action_text.addWidget(self.selection_summary_label)
+        action_text.addWidget(self.batch_hint_label)
+        action_layout.addLayout(action_text, 1)
+        action_layout.addWidget(self.remove_selected_button)
+        self.batch_edit_button.setObjectName("primaryAction")
+        action_layout.addWidget(self.batch_edit_button)
+        layout.addWidget(self.action_bar)
         layout.addWidget(self.comparison_splitter, 1)
 
         compare_tab = QWidget()
@@ -549,24 +627,22 @@ class MainWindow(QMainWindow):
             .strip()
         )
 
-        if exit_status != QProcess.ExitStatus.NormalExit or exit_code != 0:
-            detail = error_text or f"ExifTool exited with code {exit_code}."
-            self.status_label.setText(f"Metadata extraction failed: {detail}")
+        if exit_status != QProcess.ExitStatus.NormalExit:
+            self.status_label.setText(f"Metadata extraction failed: {error_text}")
             return
 
         output = bytes(self.process.readAllStandardOutput().data())
         try:
             records = parse_metadata_json(output)
         except ValueError as error:
-            self.status_label.setText(f"Could not read ExifTool output: {error}")
+            self.status_label.setText(f"Metadata extraction failed: {error_text or error}")
             return
 
         self._append_metadata_records(records)
-        self.status_label.setText(
-            f"Loaded metadata for {len(records)} files."
-            if records
-            else "ExifTool returned no metadata."
-        )
+        message = f"Loaded metadata for {len(records)} files."
+        if exit_code:
+            message += f" Some files had problems: {error_text}"
+        self.status_label.setText(message)
 
     def _on_process_error(self, error: QProcess.ProcessError) -> None:
         """Report process startup failures and restore the file picker."""
@@ -598,6 +674,7 @@ class MainWindow(QMainWindow):
     def _populate_metadata_table(self, records: list[MetadataFile]) -> None:
         """Group files according to the selected policy and prepare their tables."""
         self.metadata_records = list(records)
+        self.batch_edit_button.setText(f"Review batch edits… ({len(records)} files)")
         self.export_button.setEnabled(bool(records))
         self.batch_edit_button.setEnabled(bool(records))
         self.highlight_differences_checkbox.setEnabled(bool(records))
@@ -690,6 +767,53 @@ class MainWindow(QMainWindow):
         self.remove_selected_button.setEnabled(
             not self._extraction_running and bool(selected_rows)
         )
+        self._update_batch_button()
+
+    def _scoped_records(self) -> list[MetadataFile]:
+        """Selected rows, otherwise the visible rows of the current group."""
+        table = self.metadata_table
+        rows = [i.row() for i in table.selectionModel().selectedRows()] or [
+            row for row in range(table.rowCount()) if not table.isRowHidden(row)
+        ]
+        return [rec for row in rows if (rec := self._record_for_table_row(row)) is not None]
+
+    def _update_batch_button(self) -> None:
+        count = len(self._scoped_records())
+        self.batch_edit_button.setText(f"Review batch edits… ({count} files)")
+        self.batch_edit_button.setEnabled(
+            bool(count and self.exiftool_path) and not self._extraction_running
+        )
+        selected = len(self.metadata_table.selectionModel().selectedRows())
+        if not count:
+            summary = "No files loaded yet. Choose files to enable batch editing."
+        elif selected:
+            summary = f"{selected} file(s) selected. Batch edit will start with these."
+        else:
+            summary = f"No rows selected. Batch edit will start with all {count} file(s) in this group."
+        self.selection_summary_label.setText(summary)
+        self.batch_edit_button.setAccessibleDescription(summary)
+
+    def _read_fresh(self, records: list[MetadataFile]) -> dict[Path, MetadataFile]:
+        """Read current metadata from disk; imported values are never edited."""
+        paths = [
+            str(rec.path) for rec in records
+            if Path(rec.path).is_absolute() and Path(rec.path).is_file()
+        ]
+        if not paths or not self.exiftool_path:
+            return {}
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            output = subprocess.run(
+                [self.exiftool_path, "-json", "-G1", "-s", *paths],
+                capture_output=True,
+                timeout=120,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+            return {Path(rec.path): rec for rec in parse_metadata_json(output)}
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return {}
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def _on_table_selection_changed(self) -> None:
         """Refresh row actions and preview when table selection changes."""
@@ -707,6 +831,26 @@ class MainWindow(QMainWindow):
         self._update_file_preview()
 
     def _update_file_preview(self) -> None:
+        """Show the selected row in the preview panel and keep the hint in sync."""
+        self._show_preview_for_selection()
+        self._update_preview_hint()
+
+    def _update_preview_hint(self) -> None:
+        """Tell the user how to open, or that they are looking at, a preview."""
+        if self.active_metadata_group is None or not self.metadata_records:
+            self.preview_hint.hide()
+            return
+        self.preview_hint.show()
+        if self.preview_container.isHidden():
+            self.preview_hint.setText(
+                "Tip: click a file row to preview it beside the table (images, video and PDFs)."
+            )
+        else:
+            self.preview_hint.setText(
+                "Previewing the selected file on the right. Use × in the preview panel to close it."
+            )
+
+    def _show_preview_for_selection(self) -> None:
         """Show the current selected row in the preview panel."""
         if self.active_metadata_group is None:
             self.preview_widget.clear_preview()
@@ -724,6 +868,8 @@ class MainWindow(QMainWindow):
             row = selected_rows[0].row()
         record = self._record_for_table_row(row)
         if record is not None:
+            self.preview_title.setText(f"Preview — {Path(record.path).name}")
+            self.preview_title.setToolTip(record.path)
             self.preview_widget.show_file(record.path)
             if self.preview_container.isHidden():
                 self.preview_container.show()
@@ -905,6 +1051,7 @@ class MainWindow(QMainWindow):
             self.metadata_table.isRowHidden(index.row()) for index in selected_rows
         ):
             self.metadata_table.clearSelection()
+        self._update_batch_button()
 
     @staticmethod
     def _filter_value(record: MetadataFile, column: str | None) -> str:
@@ -975,7 +1122,23 @@ class MainWindow(QMainWindow):
         """Open staged batch editing for the currently loaded comparison files."""
         if not self.metadata_records:
             return
-        BatchWorkflowDialog(self.metadata_records, self).exec()
+        scoped = {Path(rec.path) for rec in self._scoped_records()}
+        fresh = self._read_fresh(self.metadata_records)
+        if not fresh:
+            self.status_label.setText("Could not read these files from disk, so they cannot be edited.")
+            return
+        dialog = BatchWorkflowDialog(list(fresh.values()), self, preselected=scoped)
+        dialog.exec()
+        if dialog.report is not None:
+            fresh = self._read_fresh(self.metadata_records)
+        self._populate_metadata_table(
+            [fresh.get(Path(rec.path), rec) for rec in self.metadata_records]
+        )
+        stale = sum(Path(rec.path) not in fresh for rec in self.metadata_records)
+        self.status_label.setText(
+            f"{stale} file(s) could not be read from disk; their values may be out of date."
+            if stale else "Metadata reloaded from disk."
+        )
 
     def _on_category_changed(self, index: int) -> None:
         """Switch the table to the selected file-type group."""
@@ -1025,6 +1188,8 @@ class MainWindow(QMainWindow):
                 header.set_active_filters(set())
                 header.set_sort_state(None, Qt.SortOrder.AscendingOrder)
             self._update_remove_selected_button()
+            self.difference_legend.hide()
+            self._update_preview_hint()
             return
 
         self.content_stack.setCurrentWidget(self.metadata_table)
@@ -1099,6 +1264,7 @@ class MainWindow(QMainWindow):
             self._refresh_active_filters()
         finally:
             self._rendering_metadata_table = False
+        self._update_preview_hint()
 
     def _apply_difference_highlighting(self, _enabled: bool = False) -> None:
         """Color metadata values so matching values share a color."""
@@ -1110,6 +1276,8 @@ class MainWindow(QMainWindow):
         if not isinstance(application, QApplication):
             raise RuntimeError("Metalens requires a QApplication instance.")
 
+        differing_columns = 0
+        compared_columns = 0
         for column_index, tag in enumerate(self.displayed_metadata_columns):
             if tag is None:
                 continue
@@ -1117,6 +1285,9 @@ class MainWindow(QMainWindow):
             values = [
                 format_metadata_value(record.tags.get(tag)) for record in group.records
             ]
+            compared_columns += 1
+            if len(set(values)) > 1:
+                differing_columns += 1
             value_brushes = (
                 difference_value_brushes(application.palette(), values)
                 if self.highlight_differences_checkbox.isChecked()
@@ -1140,6 +1311,22 @@ class MainWindow(QMainWindow):
                         background_brush, foreground_brush = brushes
                         item.setBackground(background_brush)
                         item.setForeground(foreground_brush)
+        self._update_difference_legend(differing_columns, compared_columns)
+
+    def _update_difference_legend(self, differing: int, compared: int) -> None:
+        """Explain the color coding in words so color is never the only cue."""
+        if not self.highlight_differences_checkbox.isChecked():
+            self.difference_legend.setText(
+                "Color key: highlighting is off. Turn on “Highlight differences” to color cells whose values differ."
+            )
+        else:
+            self.difference_legend.setText(
+                "Color key:  ■ Colored cell = this column differs between files; cells with the same color hold the same value.  "
+                "□ No color = every file has the same value in this column.  "
+                "Blank cell = that file has no such field.  "
+                f"{differing} of {compared} columns differ. Every value is also shown as text."
+            )
+        self.difference_legend.show()
 
     def _reset_header_order(self) -> None:
         """Put existing sections in logical order before rebuilding the table."""

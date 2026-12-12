@@ -11,9 +11,13 @@ from metalens.operations import (
 )
 
 BACKUP_EXPLANATION = (
-    "ExifTool saves an '<filename>_original' backup in the same folder for every modified file. "
-    "MetaLens has no built-in undo: to restore a file, delete the edited file and remove '_original' "
-    "from the backup filename. Note: '_original' backups still contain pre-edit metadata (including GPS)."
+    "'<filename>_original' files are backups. If one already existed, ExifTool keeps it, "
+    "so it may be older than your latest edit. Backups may still contain removed metadata. "
+    "Metalens has no undo. To recover:\n"
+    "1. Copy the backup into a new, separate folder.\n"
+    "2. Rename that copy to the original filename.\n"
+    "3. Open it and check it is the version you want.\n"
+    "4. Only then decide whether to replace the edited file. Keep both until verified."
 )
 
 
@@ -37,11 +41,7 @@ def reconcile_results(
             (ExecutionStatus.FAILED, "No execution outcome recorded for file."),
         )
         backup_candidate = Path(f"{target.path}_original")
-        backup_path = (
-            backup_candidate
-            if (status == ExecutionStatus.CHANGED and backup_candidate.exists())
-            else None
-        )
+        backup_path = backup_candidate if backup_candidate.exists() else None
 
         error_reason = detail if status == ExecutionStatus.FAILED else ""
         results.append(
