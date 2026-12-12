@@ -63,6 +63,7 @@ from metalens.theme import (
     difference_value_brushes,
     metadata_icon,
 )
+from metalens.workflow import BatchWorkflowDialog
 
 
 @dataclass
@@ -149,6 +150,12 @@ class MainWindow(QMainWindow):
         self.export_button.setToolTip("Export the comparison to a CSV or JSON file.")
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self._export_metadata)
+        self.batch_edit_button = QPushButton("Review batch edits…")
+        self.batch_edit_button.setEnabled(False)
+        self.batch_edit_button.setToolTip(
+            "Configure operations and review every proposed change before execution."
+        )
+        self.batch_edit_button.clicked.connect(self._open_batch_workflow)
         self.remove_selected_button = QPushButton("Remove selected")
         self.remove_selected_button.setEnabled(False)
         self.remove_selected_button.setToolTip(
@@ -270,6 +277,7 @@ class MainWindow(QMainWindow):
         header.addLayout(heading)
         header.addStretch()
         header.addWidget(self.select_files_button)
+        header.addWidget(self.batch_edit_button)
         header.addWidget(self.import_button)
         header.addWidget(self.export_button)
 
@@ -591,6 +599,7 @@ class MainWindow(QMainWindow):
         """Group files according to the selected policy and prepare their tables."""
         self.metadata_records = list(records)
         self.export_button.setEnabled(bool(records))
+        self.batch_edit_button.setEnabled(bool(records))
         self.highlight_differences_checkbox.setEnabled(bool(records))
         grouped_records: dict[str, list[MetadataFile]] = {}
         for record in self.metadata_records:
@@ -961,6 +970,12 @@ class MainWindow(QMainWindow):
             apply_theme(application, theme_mode)
         if grouping_changed and self.metadata_records:
             self._populate_metadata_table(self.metadata_records)
+
+    def _open_batch_workflow(self) -> None:
+        """Open staged batch editing for the currently loaded comparison files."""
+        if not self.metadata_records:
+            return
+        BatchWorkflowDialog(self.metadata_records, self).exec()
 
     def _on_category_changed(self, index: int) -> None:
         """Switch the table to the selected file-type group."""

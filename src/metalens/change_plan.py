@@ -19,7 +19,7 @@ from metalens.operations import (
 EXIF_DATE_FORMAT = "%Y:%m:%d %H:%M:%S"
 
 GPS_TAG_PREFIXES = ("GPS:", "Composite:GPS")
-SERIAL_TAGS = ("EXIF:SerialNumber", "EXIF:BodySerialNumber", "MakerNotes:SerialNumber")
+SERIAL_TAGS = ("EXIF:SerialNumber", "EXIF:BodySerialNumber")
 IPTC_LOCATION_TAGS = (
     "IPTC:City",
     "IPTC:Country-PrimaryLocationName",
@@ -242,52 +242,119 @@ def build_change_plan(
         elif op.op_type == OperationType.SCRUB_GPS and op.scrub_gps:
             for t in targets:
                 gps_tags = _count_matching_tags(t.metadata, GPS_TAG_PREFIXES)
-                gps_pos = _get_tag_value(
-                    t.metadata,
-                    ("Composite:GPSPosition", "GPS:GPSPosition", "GPS:GPSLatitude"),
-                )
-
                 # M2-F08: Accurate per-file GPS tag presence & count
                 if not gps_tags:
-                    tag_label = "GPS group (No GPS tags)"
-                    disp_current = "(none)"
-                    status = (
-                        ChangeStatus.UNCHANGED
-                        if t.is_writable
-                        else ChangeStatus.BLOCKED
+                    items.append(
+                        ChangeItem(
+                            file_path=t.path,
+                            file_name=t.path.name,
+                            operation_type=op.op_type,
+                            tag="GPS group (No GPS tags)",
+                            current_value="(none)",
+                            proposed_value="(none)",
+                            status=(
+                                ChangeStatus.UNCHANGED
+                                if t.is_writable
+                                else ChangeStatus.BLOCKED
+                            ),
+                            is_writable=t.is_writable,
+                            note="No GPS tags present in file.",
+                        )
                     )
-                    disp_proposed = "(none)"
-                    note = "No GPS tags present in file."
                 else:
-                    extra = f" (+{len(gps_tags) - 1} tags)" if len(gps_tags) > 1 else ""
-                    tag_label = f"GPS:GPSPosition{extra}"
-                    disp_current = gps_pos if gps_pos else f"{len(gps_tags)} GPS tag(s)"
-                    if not t.is_writable:
-                        status = ChangeStatus.BLOCKED
-                        disp_proposed = disp_current
-                        note = "Read-only file: GPS cannot be removed."
-                    elif op.scrub_gps.remove_gps:
-                        status = ChangeStatus.REMOVED
-                        disp_proposed = "(removed)"
-                        note = f"Removes all {len(gps_tags)} GPS tag(s)."
-                    else:
-                        status = ChangeStatus.UNCHANGED
-                        disp_proposed = disp_current
-                        note = "GPS removal unchecked."
+                    for tag in gps_tags:
+                        current = str(t.metadata[tag])
+                        if not t.is_writable:
+                            status = ChangeStatus.BLOCKED
+                            proposed = current
+                            note = "Read-only file: GPS cannot be removed."
+                        elif op.scrub_gps.remove_gps:
+                            status = ChangeStatus.REMOVED
+                            proposed = "(removed)"
+                            note = "This GPS metadata field will be removed."
+                        else:
+                            status = ChangeStatus.UNCHANGED
+                            proposed = current
+                            note = "GPS removal unchecked."
+                        items.append(
+                            ChangeItem(
+                                file_path=t.path,
+                                file_name=t.path.name,
+                                operation_type=op.op_type,
+                                tag=tag,
+                                current_value=current,
+                                proposed_value=proposed,
+                                status=status,
+                                is_writable=t.is_writable,
+                                note=note,
+                            )
+                        )
 
-                items.append(
-                    ChangeItem(
-                        file_path=t.path,
-                        file_name=t.path.name,
-                        operation_type=op.op_type,
-                        tag=tag_label,
-                        current_value=disp_current,
-                        proposed_value=disp_proposed,
-                        status=status,
-                        is_writable=t.is_writable,
-                        note=note,
+                selected_removal_groups = []
+                if op.scrub_gps.remove_camera_serial:
+                    selected_removal_groups.append(
+                        (
+                            SERIAL_TAGS,
+                            "Camera serial numbers",
+                        )
                     )
-                )
+                if op.scrub_gps.remove_iptc_location:
+                    selected_removal_groups.append(
+                        (
+                            IPTC_LOCATION_TAGS,
+                            "IPTC location text",
+                        )
+                    )
+                for tag_names, group_label in selected_removal_groups:
+                    present = [
+                        (tag, str(t.metadata[tag]))
+                        for tag in tag_names
+                        if tag in t.metadata
+                        and t.metadata[tag] is not None
+                        and str(t.metadata[tag]).strip()
+                    ]
+                    if not present:
+                        items.append(
+                            ChangeItem(
+                                file_path=t.path,
+                                file_name=t.path.name,
+                                operation_type=op.op_type,
+                                tag=f"{group_label} (No tags)",
+                                current_value="(none)",
+                                proposed_value="(none)",
+                                status=(
+                                    ChangeStatus.UNCHANGED
+                                    if t.is_writable
+                                    else ChangeStatus.BLOCKED
+                                ),
+                                is_writable=t.is_writable,
+                                note=f"No {group_label.lower()} tags present.",
+                            )
+                        )
+                        continue
+                    for tag, current in present:
+                        blocked = not t.is_writable
+                        items.append(
+                            ChangeItem(
+                                file_path=t.path,
+                                file_name=t.path.name,
+                                operation_type=op.op_type,
+                                tag=tag,
+                                current_value=current,
+                                proposed_value=current if blocked else "(removed)",
+                                status=(
+                                    ChangeStatus.BLOCKED
+                                    if blocked
+                                    else ChangeStatus.REMOVED
+                                ),
+                                is_writable=t.is_writable,
+                                note=(
+                                    f"Read-only file: {group_label.lower()} cannot be removed."
+                                    if blocked
+                                    else f"This {group_label.lower()} field will be removed."
+                                ),
+                            )
+                        )
 
         elif op.op_type == OperationType.SHIFT_DATE and op.shift_date:
             date_tags = ["EXIF:DateTimeOriginal"]
