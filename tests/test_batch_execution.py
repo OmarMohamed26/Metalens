@@ -123,6 +123,34 @@ def test_date_shift_plan_computes_proposed_timestamps(tmp_path: Path) -> None:
     os.chmod(tmp_path / "IMG_0416.jpg", 0o644)
 
 
+def test_scrub_plan_exposes_each_removed_location_field(tmp_path: Path) -> None:
+    image = tmp_path / "located.jpg"
+    image.write_bytes(b"fake-image-bytes")
+    plan = build_change_plan(
+        [
+            FileTarget(
+                path=image,
+                metadata={"GPS:GPSLatitude": 30.0, "IPTC:City": "Cairo"},
+            )
+        ],
+        [
+            Operation(
+                OperationType.SCRUB_GPS,
+                scrub_gps=ScrubGpsConfig(
+                    remove_gps=True,
+                    remove_iptc_location=True,
+                ),
+            )
+        ],
+    )
+
+    rows = {item.tag: item for item in plan.items}
+    assert rows["GPS:GPSLatitude"].current_value == "30.0"
+    assert rows["GPS:GPSLatitude"].proposed_value == "(removed)"
+    assert rows["IPTC:City"].current_value == "Cairo"
+    assert rows["IPTC:City"].proposed_value == "(removed)"
+
+
 def test_execution_reconciles_changed_unchanged_and_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
