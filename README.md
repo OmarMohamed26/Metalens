@@ -42,6 +42,37 @@ drop-down to sort or filter by its values; filters across columns combine and
 can be cleared from the header menu. Click a header to sort, and drag any table
 header to reorder columns.
 
+## Extended metadata engine
+
+The metadata engine now includes the feature-branch planning, execution, and verification
+services in addition to the comparison interface:
+
+- **Core metadata fields:** typed edits for creator/artist, rights, title, description,
+  captions/comments, PDF text, keywords, date fields, and selective metadata copying.
+  Format support is checked per field, and plans report unsupported or blocked files
+  instead of silently skipping them.
+- **GPS and image orientation:** manual decimal GPS coordinates (including optional
+  altitude), EXIF orientation updates, and GPX track-based geotagging with timestamp
+  matching and configurable offsets.
+- **ICC profiles:** inspect, import, copy, replace, or explicitly remove embedded color
+  profiles, with post-write verification.
+- **Selective privacy removal:** independently plan removal of GPS, camera/lens serials,
+  IPTC and XMP location fields, selected metadata groups, exact sensitive tags, and—only
+  when explicitly selected—ICC profiles.
+- **Advanced removal audit:** a conservative remove-all planner reports what will be
+  removed, what is retained, unsupported fields, and anything that cannot be verified.
+  It requires explicit acknowledgement and confirmation before execution.
+- **File organization:** preview metadata-based renames and directory structures, with
+  explicit policies for missing values, ambiguous time zones, and destination collisions.
+  File moves are non-overwriting and require confirmation.
+
+All of these services are included as tested Python engine modules. The current desktop
+workflow keeps the existing `main` interface and its established copyright, date-shift,
+and GPS-removal screens; the newer core-field editor, remove-all audit, and file
+organization services are not yet exposed as additional desktop controls. They should
+be connected through preview and confirmation screens rather than invoked directly
+from a UI event.
+
 ## Requirements
 
 - Python 3.10 or newer
