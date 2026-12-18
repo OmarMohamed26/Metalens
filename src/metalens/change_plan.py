@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import math
 import os
+import re
 import shlex
 import stat
 from datetime import datetime, timedelta
@@ -12,8 +14,10 @@ from metalens.operations import (
     ChangePlan,
     ChangeStatus,
     FileTarget,
+    ManualGpsConfig,
     Operation,
     OperationType,
+    ORIENTATION_LABELS,
     RemovalScopeItem,
 )
 
@@ -21,6 +25,9 @@ EXIF_DATE_FORMAT = "%Y:%m:%d %H:%M:%S"
 
 GPS_TAG_PREFIXES = ("GPS:", "Composite:GPS")
 SERIAL_TAGS = ("EXIF:SerialNumber", "EXIF:BodySerialNumber")
+GPS_WRITABLE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".tif", ".tiff", ".dng"})
+ORIENTATION_WRITABLE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".tif", ".tiff", ".dng"})
+
 IPTC_LOCATION_TAGS = (
     "IPTC:City",
     "IPTC:Country-PrimaryLocationName",
@@ -76,6 +83,143 @@ def _shift_exif_timestamp(raw_value: str, hours: int, minutes: int) -> str | Non
         return shifted.strftime(EXIF_DATE_FORMAT)
     except ValueError:
         return None
+
+
+def _number_text(value: float) -> str:
+    return format(float(value), ".10g")
+
+
+def build_gps_exiftool_arguments(
+    config: ManualGpsConfig,
+    *,
+    include_latitude: bool = True,
+    include_longitude: bool = True,
+    include_altitude: bool = True,
+) -> list[str]:
+    """Build reusable safe ExifTool assignments for signed decimal GPS data.
+
+    Engineers adding another GPS source (for example GPX) should pass a
+    validated ``ManualGpsConfig`` and reuse this mapping rather than inventing
+    separate reference or altitude semantics.
+    """
+    arguments: list[str] = []
+    if include_latitude:
+        latitude_ref = (
+            "S"
+            if config.latitude < 0
+            or (config.latitude == 0 and math.copysign(1, config.latitude) < 0)
+            else "N"
+        )
+        arguments.extend(
+            [
+                f"-GPS:GPSLatitude={_number_text(abs(config.latitude))}",
+                f"-GPS:GPSLatitudeRef={latitude_ref}",
+            ]
+        )
+    if include_longitude:
+        longitude_ref = (
+            "W"
+            if config.longitude < 0
+            or (config.longitude == 0 and math.copysign(1, config.longitude) < 0)
+            else "E"
+        )
+        arguments.extend(
+            [
+                f"-GPS:GPSLongitude={_number_text(abs(config.longitude))}",
+                f"-GPS:GPSLongitudeRef={longitude_ref}",
+            ]
+        )
+    if include_altitude and config.altitude_m is not None:
+        arguments.extend(
+            [
+                f"-GPS:GPSAltitude={_number_text(abs(config.altitude_m))}",
+                f"-GPS:GPSAltitudeRef={1 if config.altitude_m < 0 or (config.altitude_m == 0 and math.copysign(1, config.altitude_m) < 0) else 0}",
+            ]
+        )
+    return arguments
+
+
+def _format_supported(path: Path, supported: frozenset[str]) -> bool:
+    return path.suffix.casefold() in supported
+
+
+def _parse_coordinate(value: object) -> float | None:
+    """Parse ExifTool decimal, DMS, or altitude display text to magnitude."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return abs(number) if number == number and abs(number) != float("inf") else None
+    text = str(value).strip()
+    if text.casefold().endswith(" m"):
+        text = text[:-2].strip()
+    try:
+        number = float(text)
+        return abs(number) if number == number and abs(number) != float("inf") else None
+    except ValueError:
+        pass
+    match = re.search(r"(-?\d+(?:\.\d+)?)\s*deg\s*(\d+(?:\.\d+)?)?['′]?\s*(\d+(?:\.\d+)?)?", text, re.I)
+    if not match:
+        return None
+    degrees = float(match.group(1))
+    minutes = float(match.group(2) or 0)
+    seconds = float(match.group(3) or 0)
+    if minutes >= 60 or seconds >= 60:
+        return None
+    return abs(degrees) + minutes / 60 + seconds / 3600
+
+
+def _current_signed_coordinate(metadata: dict[str, Any], name: str) -> float | None:
+    composite = metadata.get(f"Composite:GPS{name}")
+    if composite is not None:
+        try:
+            return float(composite)
+        except (TypeError, ValueError):
+            pass
+    value = metadata.get(f"GPS:GPS{name}")
+    reference = metadata.get(f"GPS:GPS{name}Ref")
+    if value is None:
+        value = metadata.get(f"Composite:GPS{name}")
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+    magnitude = _parse_coordinate(value)
+    if magnitude is None:
+        return None
+    ref = str(reference or "").strip().upper()
+    if ref in {"S", "W", "SOUTH", "WEST"}:
+        return -magnitude
+    if ref in {"N", "E", "NORTH", "EAST"}:
+        return magnitude
+    return None
+
+
+def _coordinate_display(value: float | None, axis: str) -> str:
+    if value is None:
+        return "(missing or invalid)"
+    positive_ref, negative_ref = (
+        ("N", "S") if axis == "latitude" else ("E", "W")
+    )
+    ref = negative_ref if math.copysign(1, value) < 0 else positive_ref
+    return f"{abs(value):.8f}° {ref}"
+
+
+def _current_orientation(metadata: dict[str, Any]) -> int | None:
+    raw = metadata.get("IFD0:Orientation", metadata.get("EXIF:Orientation"))
+    if raw is None:
+        return None
+    try:
+        value = int(str(raw).strip().split()[0])
+    except (TypeError, ValueError):
+        # ExifTool's non-numeric display values are mapped to standard labels.
+        label = str(raw).strip().casefold()
+        for number, description in ORIENTATION_LABELS.items():
+            if label == description.casefold():
+                return number
+        return None
+    return value if value in ORIENTATION_LABELS else None
 
 
 def build_exiftool_invocations(
@@ -157,6 +301,32 @@ def build_exiftool_invocations(
                         for tag in IPTC_LOCATION_TAGS
                         if tag in removed_tags
                     )
+
+            elif operation.op_type is OperationType.SET_GPS and operation.manual_gps:
+                changed_tags = {item.tag for item in operation_items}
+                cfg = operation.manual_gps
+                if changed_tags & {"GPS:GPSLatitude", "GPS:GPSLatitudeRef"}:
+                    regular_args.extend(
+                        build_gps_exiftool_arguments(
+                            cfg, include_longitude=False, include_altitude=False
+                        )
+                    )
+                if changed_tags & {"GPS:GPSLongitude", "GPS:GPSLongitudeRef"}:
+                    regular_args.extend(
+                        build_gps_exiftool_arguments(
+                            cfg, include_latitude=False, include_altitude=False
+                        )
+                    )
+                if changed_tags & {"GPS:GPSAltitude", "GPS:GPSAltitudeRef"}:
+                    regular_args.extend(
+                        build_gps_exiftool_arguments(
+                            cfg, include_latitude=False, include_longitude=False
+                        )
+                    )
+
+            elif operation.op_type is OperationType.SET_ORIENTATION and operation.orientation:
+                if any(item.tag == "IFD0:Orientation" for item in operation_items):
+                    regular_args.append(f"-IFD0:Orientation={operation.orientation.value}")
 
         commands: list[list[str]] = []
         if regular_args:
@@ -476,6 +646,91 @@ def build_change_plan(
                             note=note,
                         )
                     )
+
+        elif op.op_type == OperationType.SET_GPS and op.manual_gps:
+            cfg = op.manual_gps
+            gps_assignments = {
+                argument.split("=", 1)[0][1:]: argument.split("=", 1)[1]
+                for argument in build_gps_exiftool_arguments(cfg)
+            }
+            latitude_ref = gps_assignments["GPS:GPSLatitudeRef"]
+            longitude_ref = gps_assignments["GPS:GPSLongitudeRef"]
+            for target in targets:
+                supported = _format_supported(target.path, GPS_WRITABLE_EXTENSIONS)
+                blocked_note = (
+                    f"GPS writing is not enabled for {target.path.suffix or 'extensionless'} files; supported formats: JPEG, TIFF, DNG."
+                )
+                current_lat = _current_signed_coordinate(target.metadata, "Latitude")
+                current_lon = _current_signed_coordinate(target.metadata, "Longitude")
+                fields = [
+                    ("GPS:GPSLatitude", _coordinate_display(current_lat, "latitude"), _number_text(abs(cfg.latitude)), current_lat is not None and abs(current_lat - cfg.latitude) < 2e-6, "Latitude magnitude; reference is stored separately."),
+                    ("GPS:GPSLatitudeRef", str(target.metadata.get("GPS:GPSLatitudeRef", "(missing)")), latitude_ref, str(target.metadata.get("GPS:GPSLatitudeRef", "")).strip().upper() == latitude_ref, "N/S reference derived from the sign of latitude."),
+                    ("GPS:GPSLongitude", _coordinate_display(current_lon, "longitude"), _number_text(abs(cfg.longitude)), current_lon is not None and abs(current_lon - cfg.longitude) < 2e-6, "Longitude magnitude; reference is stored separately."),
+                    ("GPS:GPSLongitudeRef", str(target.metadata.get("GPS:GPSLongitudeRef", "(missing)")), longitude_ref, str(target.metadata.get("GPS:GPSLongitudeRef", "")).strip().upper() == longitude_ref, "E/W reference derived from the sign of longitude."),
+                ]
+                if cfg.altitude_m is not None:
+                    alt_ref = 1 if cfg.altitude_m < 0 or (cfg.altitude_m == 0 and math.copysign(1, cfg.altitude_m) < 0) else 0
+                    current_alt = target.metadata.get("GPS:GPSAltitude")
+                    current_alt_ref = target.metadata.get("GPS:GPSAltitudeRef")
+                    fields.extend(
+                        [
+                            ("GPS:GPSAltitude", str(current_alt) if current_alt is not None else "(missing)", _number_text(abs(cfg.altitude_m)), current_alt is not None and _parse_coordinate(current_alt) is not None and abs(_parse_coordinate(current_alt) - abs(cfg.altitude_m)) < 1e-3, "Altitude magnitude in meters."),
+                            ("GPS:GPSAltitudeRef", str(current_alt_ref) if current_alt_ref is not None else "(missing)", str(alt_ref), str(current_alt_ref).strip() == str(alt_ref) if current_alt_ref is not None else False, "0 = above sea level; 1 = below sea level."),
+                        ]
+                    )
+                for tag, current, proposed, unchanged, detail in fields:
+                    if not target.is_writable or not supported:
+                        status = ChangeStatus.BLOCKED
+                        note = "Read-only file: GPS cannot be changed." if not target.is_writable else blocked_note
+                        shown_proposed = current
+                    elif unchanged:
+                        status = ChangeStatus.UNCHANGED
+                        note = "Already matches the proposed GPS value. " + detail
+                        shown_proposed = proposed
+                    else:
+                        status = ChangeStatus.MODIFIED
+                        note = detail
+                        shown_proposed = proposed
+                    items.append(
+                        ChangeItem(
+                            file_path=target.path, file_name=target.path.name,
+                            operation_type=op.op_type, tag=tag,
+                            current_value=current, proposed_value=shown_proposed,
+                            status=status, is_writable=target.is_writable, note=note,
+                        )
+                    )
+
+        elif op.op_type == OperationType.SET_ORIENTATION and op.orientation:
+            proposed = op.orientation.value
+            for target in targets:
+                raw_current = target.metadata.get("IFD0:Orientation", target.metadata.get("EXIF:Orientation"))
+                current = str(raw_current) if raw_current is not None else "(missing)"
+                current_number = _current_orientation(target.metadata)
+                supported = _format_supported(target.path, ORIENTATION_WRITABLE_EXTENSIONS)
+                if not target.is_writable:
+                    status = ChangeStatus.BLOCKED
+                    shown_proposed = current
+                    note = "Read-only file: Orientation cannot be changed."
+                elif not supported:
+                    status = ChangeStatus.BLOCKED
+                    shown_proposed = current
+                    note = f"EXIF Orientation writing is not enabled for {target.path.suffix or 'extensionless'} files; supported formats: JPEG, TIFF, DNG."
+                elif current_number == proposed:
+                    status = ChangeStatus.UNCHANGED
+                    shown_proposed = str(proposed)
+                    note = f"Already set to {ORIENTATION_LABELS[proposed]}. Metadata only; pixels are not rotated or re-encoded."
+                else:
+                    status = ChangeStatus.MODIFIED
+                    shown_proposed = str(proposed)
+                    note = f"{ORIENTATION_LABELS[proposed]}. Metadata only; pixels are not rotated or re-encoded."
+                items.append(
+                    ChangeItem(
+                        file_path=target.path, file_name=target.path.name,
+                        operation_type=op.op_type, tag="IFD0:Orientation",
+                        current_value=current, proposed_value=shown_proposed,
+                        status=status, is_writable=target.is_writable, note=note,
+                    )
+                )
 
     removal_scope = build_removal_scope(targets, operations)
     for scope_item in removal_scope:

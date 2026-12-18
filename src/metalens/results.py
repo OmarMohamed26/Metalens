@@ -8,6 +8,7 @@ from metalens.operations import (
     ChangeStatus,
     ExecutionResult,
     ExecutionStatus,
+    PathMapping,
 )
 
 BACKUP_EXPLANATION = (
@@ -24,6 +25,7 @@ def reconcile_results(
     invocation_count: int,
     raw_stdout: str,
     raw_stderr: str,
+    path_mappings: list[PathMapping] | None = None,
 ) -> BatchExecutionReport:
     """Reconcile plan rows with process outcomes and verified backup paths."""
     results: list[ExecutionResult] = []
@@ -90,4 +92,5 @@ def reconcile_results(
         invocation_count=invocation_count,
         skipped_count=skipped_count,
         verification_failed_count=verification_failed_count,
+        path_mappings=list(path_mappings or []),
     )

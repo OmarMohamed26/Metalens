@@ -50,7 +50,7 @@ def _new_backup_path(target: Path, before: tuple[int, int, int, int] | None) -> 
 def _read_back_metadata(binary: str, target: Path) -> dict[str, object]:
     """Read one file using the same resolved ExifTool executable as the writer."""
     process = subprocess.run(
-        [binary, "-json", "-G1", "-s", "--", str(target)],
+        [binary, "-json", "-G1", "-s", "-n", "--", str(target)],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -91,7 +91,17 @@ def _verify_planned_changes(
             problems.append(f"{item.tag} is missing after the write")
             continue
         actual_text = format_metadata_value(actual)
-        if actual_text != item.proposed_value:
+        if item.tag in {"GPS:GPSLatitude", "GPS:GPSLongitude", "GPS:GPSAltitude"}:
+            try:
+                tolerance = 1e-3 if item.tag == "GPS:GPSAltitude" else 2e-6
+                numeric_match = abs(float(actual) - float(item.proposed_value)) <= tolerance
+            except (TypeError, ValueError):
+                numeric_match = False
+            if not numeric_match:
+                problems.append(
+                    f"{item.tag} read back as {actual_text!r}, expected {item.proposed_value!r}"
+                )
+        elif actual_text != item.proposed_value:
             problems.append(
                 f"{item.tag} read back as {actual_text!r}, expected {item.proposed_value!r}"
             )
