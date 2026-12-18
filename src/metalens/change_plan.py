@@ -9,15 +9,33 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from metalens.gpx import (
+    GpxError,
+    GpxMatchError,
+    match_gpx_timestamp,
+    parse_capture_timestamp,
+    parse_gpx_file,
+)
+from metalens.icc_profiles import (
+    ICC_WRITABLE_EXTENSIONS,
+    IccProfileError,
+    infer_color_space,
+    load_icc_profile_file,
+    profile_color_space_from_metadata,
+)
 from metalens.operations import (
     ChangeItem,
     ChangePlan,
     ChangeStatus,
     FileTarget,
+    GpxGeotagConfig,
+    ICCProfileConfig,
+    ICCProfileSourceKind,
     ManualGpsConfig,
     Operation,
     OperationType,
     ORIENTATION_LABELS,
+    SAFE_REMOVAL_GROUPS,
     RemovalScopeItem,
 )
 
@@ -34,6 +52,43 @@ IPTC_LOCATION_TAGS = (
     "IPTC:Country-PrimaryLocationCode",
     "IPTC:Sub-location",
     "IPTC:Province-State",
+)
+
+CAMERA_DEVICE_SERIAL_TAGS = (
+    "EXIF:SerialNumber",
+    "EXIF:BodySerialNumber",
+    "EXIF:CameraSerialNumber",
+    "EXIF:LensSerialNumber",
+    "EXIF:InternalSerialNumber",
+    "XMP-aux:SerialNumber",
+    "XMP-aux:LensSerialNumber",
+    "XMP-exifEX:SerialNumber",
+)
+
+XMP_LOCATION_TAGS = (
+    "XMP-iptcCore:Location",
+    "XMP-iptcCore:CountryCode",
+    "XMP-iptcCore:CountryName",
+    "XMP-photoshop:City",
+    "XMP-photoshop:State",
+    "XMP-photoshop:Country",
+    "XMP-exif:GPSLatitude",
+    "XMP-exif:GPSLongitude",
+    "XMP-exif:GPSAltitude",
+    "XMP-exif:GPSDateTime",
+    "XMP-exif:GPSAreaInformation",
+    "XMP-exif:GPSDestLatitude",
+    "XMP-exif:GPSDestLongitude",
+    "XMP-exif:GPSDestBearing",
+    "XMP-exif:GPSDestDistance",
+)
+XMP_LOCATION_PREFIXES = (
+    "XMP-iptcExt:LocationShown",
+    "XMP-iptcExt:LocationCreated",
+)
+
+SELECTIVE_REMOVAL_EXTENSIONS = frozenset(
+    {".jpg", ".jpeg", ".tif", ".tiff", ".png", ".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".rw2", ".orf"}
 )
 
 
@@ -290,16 +345,75 @@ def build_exiftool_invocations(
 
                 if operation.scrub_gps.remove_camera_serial:
                     regular_args.extend(
-                        f"-{tag}="
-                        for tag in ("EXIF:SerialNumber", "EXIF:BodySerialNumber")
-                        if tag in removed_tags
+                        f"-{tag}=" for tag in CAMERA_DEVICE_SERIAL_TAGS if tag in removed_tags
                     )
 
                 if operation.scrub_gps.remove_iptc_location:
                     regular_args.extend(
+                        f"-{tag}=" for tag in IPTC_LOCATION_TAGS if tag in removed_tags
+                    )
+
+                if operation.scrub_gps.remove_xmp_location:
+                    regular_args.extend(
                         f"-{tag}="
-                        for tag in IPTC_LOCATION_TAGS
-                        if tag in removed_tags
+                        for tag in removed_tags
+                        if tag in XMP_LOCATION_TAGS
+                        or any(tag.startswith(prefix) for prefix in XMP_LOCATION_PREFIXES)
+                    )
+
+                regular_args.extend(
+                    f"-{tag}=" for tag in operation.scrub_gps.sensitive_tags if tag in removed_tags
+                )
+                regular_args.extend(
+                    f"-{group}:all="
+                    for group in operation.scrub_gps.metadata_groups
+                    if any(_group_matches_tag(group, tag) for tag in removed_tags)
+                )
+                if operation.scrub_gps.remove_icc_profile and "ICC_Profile" in removed_tags:
+                    regular_args.append("-ICC_Profile=")
+
+            elif operation.op_type is OperationType.GEOTAG_GPX and operation.gpx_geotag:
+                # A file may be actionable for another operation while its GPX
+                # match is blocked. Never let that unrelated write trigger an
+                # unmatched or unsupported geotag operation.
+                if not any(item.tag.startswith("GPS:") for item in operation_items):
+                    continue
+                timestamp, _ = parse_capture_timestamp(target.metadata)
+                if timestamp is None:
+                    continue
+                timestamp_text = timestamp.strftime("%Y:%m:%d %H:%M:%S")
+                if timestamp.microsecond:
+                    timestamp_text += f".{timestamp.microsecond:06d}".rstrip("0")
+                timestamp_text += "+00:00"
+                regular_args.append(f"-geotag={operation.gpx_geotag.gpx_path.resolve(strict=False)}")
+                # Keep ExifTool's default 1800-second interpolation window, but
+                # disable its default 1800-second edge extrapolation: preview
+                # eligibility never approves an extrapolated position.
+                regular_args.extend([
+                    "-api", "GeoMaxIntSecs=1800",
+                    "-api", "GeoMaxExtSecs=0",
+                ])
+                if operation.gpx_geotag.time_offset_seconds:
+                    offset_text = format(float(operation.gpx_geotag.time_offset_seconds), "+.6g")
+                    regular_args.append(f"-geosync={offset_text}")
+                # Restrict geotagging to EXIF so pre-existing XMP GPS values are
+                # not silently updated outside this operation's preview scope.
+                regular_args.append(f"-EXIF:Geotime={timestamp_text}")
+
+            elif operation.op_type is OperationType.SET_ICC_PROFILE and operation.icc_profile:
+                if not any(
+                    item.tag == "ICC_Profile" and item.status is ChangeStatus.MODIFIED
+                    for item in operation_items
+                ):
+                    continue
+                config = operation.icc_profile
+                if config.source_kind is ICCProfileSourceKind.IMPORT_FILE:
+                    regular_args.append(
+                        f"-ICC_Profile<={config.source_path.resolve(strict=False)}"
+                    )
+                else:
+                    regular_args.extend(
+                        ["-tagsFromFile", str(config.source_path.resolve(strict=False)), "-ICC_Profile"]
                     )
 
             elif operation.op_type is OperationType.SET_GPS and operation.manual_gps:
@@ -328,6 +442,7 @@ def build_exiftool_invocations(
                 if any(item.tag == "IFD0:Orientation" for item in operation_items):
                     regular_args.append(f"-IFD0:Orientation={operation.orientation.value}")
 
+        regular_args = list(dict.fromkeys(regular_args))
         commands: list[list[str]] = []
         if regular_args:
             commands.append(["exiftool", *regular_args, "--", str(target.path)])
@@ -345,10 +460,88 @@ def build_exiftool_invocations(
     return invocations_by_file
 
 
+def _metadata_has_icc(metadata: dict[str, Any]) -> bool | None:
+    """Return True/False when ICC presence was inspected, else None.
+
+    An explicit ``ICC_Profile: None`` sentinel may be added by the integration
+    layer after binary profile inspection to distinguish a known-absent profile
+    from a metadata snapshot that simply did not request ICC data.
+    """
+    keys = [
+        key for key in metadata
+        if key == "ICC_Profile" or key.startswith(("ICC_Profile:", "ICC-header:"))
+    ]
+    if not keys:
+        # The ordinary metadata query does not include the binary ICC block
+        # unless it was explicitly requested. Absence is therefore unknown.
+        return None
+    return any(
+        metadata[key] is not None and str(metadata[key]).strip()
+        for key in keys
+    )
+
+
+def _xmp_location_tags(metadata: dict[str, Any]) -> list[str]:
+    selected = set(XMP_LOCATION_TAGS)
+    return sorted(
+        key
+        for key, value in metadata.items()
+        if value is not None
+        and str(value).strip()
+        and (
+            key in selected
+            or any(key.startswith(prefix) for prefix in XMP_LOCATION_PREFIXES)
+        )
+    )
+
+
+def _group_matches_tag(group: str, tag: str) -> bool:
+    tag_group = tag.partition(":")[0]
+    if group == "XMP":
+        return tag_group == "XMP" or tag_group.startswith("XMP-")
+    return tag_group.casefold() == group.casefold()
+
+
+def _selected_sensitive_group_tags(metadata: dict[str, Any], groups: tuple[str, ...]) -> list[str]:
+    return sorted(
+        key
+        for key, value in metadata.items()
+        if value is not None
+        and str(value).strip()
+        and any(_group_matches_tag(group, key) for group in groups)
+        and key.partition(":")[0].casefold() not in {"icc_profile", "icc-header", "makernotes"}
+    )
+
+
+def _present_tags(metadata: dict[str, Any], candidates: tuple[str, ...]) -> list[str]:
+    return [
+        tag for tag in candidates
+        if tag in metadata and metadata[tag] is not None and str(metadata[tag]).strip()
+    ]
+
+
+def _scope_row(
+    label: str,
+    targets: list[FileTarget],
+    tag_selector,
+    selected: bool,
+    *,
+    keep_warning: str = "",
+) -> RemovalScopeItem:
+    present_count = sum(1 for target in targets if tag_selector(target.metadata))
+    return RemovalScopeItem(
+        group_label=label,
+        present_in_count=present_count,
+        total_files=len(targets),
+        action="REMOVE" if selected else "KEEP",
+        warning=keep_warning if not selected and present_count else "",
+    )
+
+
 def build_removal_scope(
     targets: list[FileTarget], operations: list[Operation]
 ) -> list[RemovalScopeItem]:
-    """Build the REMOVED vs REMAIN breakdown for Screen 3 (M2-F02 & M2-F07)."""
+    """Summarize the six independently selectable privacy scopes plus ICC."""
     scrub_ops = [
         op.scrub_gps
         for op in operations
@@ -356,69 +549,81 @@ def build_removal_scope(
     ]
     if not scrub_ops:
         return []
-
     cfg = scrub_ops[0]
-    total = len(targets)
-
-    gps_files = sum(
-        1 for t in targets if _count_matching_tags(t.metadata, GPS_TAG_PREFIXES)
-    )
-    serial_files = sum(
-        1 for t in targets if _count_matching_tags(t.metadata, (), SERIAL_TAGS)
-    )
-    iptc_loc_files = sum(
-        1 for t in targets if _count_matching_tags(t.metadata, (), IPTC_LOCATION_TAGS)
-    )
-    xmp_files = sum(1 for t in targets if _count_matching_tags(t.metadata, ("XMP:",)))
-    icc_files = sum(
-        1 for t in targets if _count_matching_tags(t.metadata, ("ICC_Profile:",))
-    )
-
-    scope: list[RemovalScopeItem] = [
-        RemovalScopeItem(
-            group_label="GPS group (position, altitude, timestamp, datum)",
-            present_in_count=gps_files,
-            total_files=total,
-            action="REMOVE" if cfg.remove_gps else "KEEP",
+    selected_groups = cfg.metadata_groups
+    return [
+        _scope_row(
+            "GPS metadata (position, altitude, timestamp, datum)",
+            targets,
+            lambda metadata: _count_matching_tags(metadata, GPS_TAG_PREFIXES),
+            cfg.remove_gps,
+            keep_warning="GPS metadata remains unless its scope is selected.",
         ),
-        RemovalScopeItem(
-            group_label="Camera serial numbers (EXIF:SerialNumber, BodySerialNumber)",
-            present_in_count=serial_files,
-            total_files=total,
-            action="REMOVE" if cfg.remove_camera_serial else "KEEP",
-            warning="Remains in files unless ticked in Configure."
-            if (not cfg.remove_camera_serial and serial_files > 0)
-            else "",
+        _scope_row(
+            "Camera/device identifiers (camera and lens serial numbers)",
+            targets,
+            lambda metadata: _present_tags(metadata, CAMERA_DEVICE_SERIAL_TAGS),
+            cfg.remove_camera_serial,
+            keep_warning="Camera/device serial identifiers remain unless selected.",
         ),
-        RemovalScopeItem(
-            group_label="IPTC location text (City, Country, Sub-location, State)",
-            present_in_count=iptc_loc_files,
-            total_files=total,
-            action="REMOVE" if cfg.remove_iptc_location else "KEEP",
-            warning="IPTC location text stays in files unless ticked in Configure."
-            if (not cfg.remove_iptc_location and iptc_loc_files > 0)
-            else "",
+        _scope_row(
+            "IPTC location information",
+            targets,
+            lambda metadata: _present_tags(metadata, IPTC_LOCATION_TAGS),
+            cfg.remove_iptc_location,
+            keep_warning="IPTC location text remains unless selected.",
         ),
-        RemovalScopeItem(
-            group_label="XMP metadata (Creator, Rights, keywords)",
-            present_in_count=xmp_files,
-            total_files=total,
-            action="KEEP",
+        _scope_row(
+            "XMP location information",
+            targets,
+            _xmp_location_tags,
+            cfg.remove_xmp_location,
+            keep_warning="XMP location fields remain unless selected.",
         ),
-        RemovalScopeItem(
-            group_label="ICC_Profile & image pixel data",
-            present_in_count=icc_files or total,
-            total_files=total,
-            action="KEEP",
+        _scope_row(
+            "Other explicitly selected sensitive tags",
+            targets,
+            lambda metadata: _present_tags(metadata, cfg.sensitive_tags),
+            bool(cfg.sensitive_tags),
+            keep_warning="Only explicitly named sensitive tags are considered; all others remain.",
+        ),
+        _scope_row(
+            "Selected metadata groups: " + (", ".join(selected_groups) if selected_groups else "none"),
+            targets,
+            lambda metadata: _selected_sensitive_group_tags(metadata, selected_groups),
+            bool(selected_groups),
+            keep_warning="Unselected metadata groups remain.",
+        ),
+        _scope_row(
+            "ICC color profile",
+            targets,
+            lambda metadata: _metadata_has_icc(metadata) is True,
+            cfg.remove_icc_profile,
+            keep_warning="ICC profiles are preserved by default.",
         ),
     ]
-    return scope
 
 
 def build_change_plan(
     targets: list[FileTarget], operations: list[Operation]
 ) -> ChangePlan:
     """Generate a per-file change plan before running ExifTool."""
+    removes_icc = any(
+        operation.op_type is OperationType.SCRUB_GPS
+        and operation.scrub_gps is not None
+        and operation.scrub_gps.remove_icc_profile
+        for operation in operations
+    )
+    replaces_icc = any(
+        operation.op_type is OperationType.SET_ICC_PROFILE
+        and operation.icc_profile is not None
+        for operation in operations
+    )
+    if removes_icc and replaces_icc:
+        raise ValueError(
+            "An ICC profile cannot be removed and imported/replaced in the same operation plan."
+        )
+
     items: list[ChangeItem] = []
     warnings: list[str] = []
 
@@ -499,10 +704,16 @@ def build_change_plan(
                             status = ChangeStatus.BLOCKED
                             proposed = current
                             note = "Read-only file: GPS cannot be removed."
-                        elif op.scrub_gps.remove_gps:
+                        elif op.scrub_gps.remove_gps and _format_supported(
+                            t.path, SELECTIVE_REMOVAL_EXTENSIONS
+                        ):
                             status = ChangeStatus.REMOVED
                             proposed = "(removed)"
                             note = "This GPS metadata field will be removed."
+                        elif op.scrub_gps.remove_gps:
+                            status = ChangeStatus.BLOCKED
+                            proposed = current
+                            note = "This file format is not enabled for selective GPS removal."
                         else:
                             status = ChangeStatus.UNCHANGED
                             proposed = current
@@ -521,22 +732,25 @@ def build_change_plan(
                             )
                         )
 
-                selected_removal_groups = []
-                if op.scrub_gps.remove_camera_serial:
-                    selected_removal_groups.append(
-                        (
-                            SERIAL_TAGS,
-                            "Camera serial numbers",
-                        )
-                    )
-                if op.scrub_gps.remove_iptc_location:
-                    selected_removal_groups.append(
-                        (
-                            IPTC_LOCATION_TAGS,
-                            "IPTC location text",
-                        )
-                    )
-                for tag_names, group_label in selected_removal_groups:
+                reported_tags = set(gps_tags)
+                privacy_scopes = (
+                    (
+                        CAMERA_DEVICE_SERIAL_TAGS,
+                        "Camera/device serial identifiers",
+                        op.scrub_gps.remove_camera_serial,
+                    ),
+                    (
+                        IPTC_LOCATION_TAGS,
+                        "IPTC location information",
+                        op.scrub_gps.remove_iptc_location,
+                    ),
+                    (
+                        tuple(XMP_LOCATION_TAGS),
+                        "XMP location information",
+                        op.scrub_gps.remove_xmp_location,
+                    ),
+                )
+                for tag_names, group_label, selected in privacy_scopes:
                     present = [
                         (tag, str(t.metadata[tag]))
                         for tag in tag_names
@@ -544,27 +758,65 @@ def build_change_plan(
                         and t.metadata[tag] is not None
                         and str(t.metadata[tag]).strip()
                     ]
-                    if not present:
-                        items.append(
-                            ChangeItem(
-                                file_path=t.path,
-                                file_name=t.path.name,
-                                operation_type=op.op_type,
-                                tag=f"{group_label} (No tags)",
-                                current_value="(none)",
-                                proposed_value="(none)",
-                                status=(
-                                    ChangeStatus.UNCHANGED
-                                    if t.is_writable
-                                    else ChangeStatus.BLOCKED
-                                ),
-                                is_writable=t.is_writable,
-                                note=f"No {group_label.lower()} tags present.",
-                            )
+                    if group_label == "XMP location information":
+                        present.extend(
+                            (tag, str(t.metadata[tag]))
+                            for tag in _xmp_location_tags(t.metadata)
+                            if tag not in {existing[0] for existing in present}
                         )
+                    if not present:
+                        if selected:
+                            items.append(
+                                ChangeItem(
+                                    file_path=t.path,
+                                    file_name=t.path.name,
+                                    operation_type=op.op_type,
+                                    tag=f"{group_label} (No tags)",
+                                    current_value="(none)",
+                                    proposed_value="(none)",
+                                    status=(
+                                        ChangeStatus.UNCHANGED
+                                        if t.is_writable else ChangeStatus.BLOCKED
+                                    ),
+                                    is_writable=t.is_writable,
+                                    note=(
+                                        f"No {group_label.lower()} tags are visible in this file."
+                                        if t.is_writable else
+                                        "Read-only file; no metadata changes can be applied."
+                                    ),
+                                )
+                            )
                         continue
                     for tag, current in present:
-                        blocked = not t.is_writable
+                        reported_tags.add(tag)
+                        selected_by_group = any(
+                            _group_matches_tag(group, tag)
+                            for group in op.scrub_gps.metadata_groups
+                        )
+                        selected_by_exact_tag = tag in op.scrub_gps.sensitive_tags
+                        selected_for_tag = (
+                            selected or selected_by_group or selected_by_exact_tag
+                        )
+                        blocked = selected_for_tag and (
+                            not t.is_writable
+                            or not _format_supported(t.path, SELECTIVE_REMOVAL_EXTENSIONS)
+                        )
+                        status = (
+                            ChangeStatus.BLOCKED if blocked or not t.is_writable else
+                            ChangeStatus.REMOVED if selected_for_tag else ChangeStatus.UNCHANGED
+                        )
+                        proposed = current if not selected_for_tag or blocked else "(removed)"
+                        if blocked or not t.is_writable:
+                            note = (
+                                "The file is read-only or this format is not enabled for "
+                                "selective metadata removal."
+                                if selected_for_tag else
+                                "Read-only file; this metadata remains unchanged."
+                            )
+                        elif selected_for_tag:
+                            note = f"This {group_label.lower()} field will be removed by a selected scope."
+                        else:
+                            note = f"This {group_label.lower()} field remains; its scope is not selected."
                         items.append(
                             ChangeItem(
                                 file_path=t.path,
@@ -572,20 +824,196 @@ def build_change_plan(
                                 operation_type=op.op_type,
                                 tag=tag,
                                 current_value=current,
-                                proposed_value=current if blocked else "(removed)",
+                                proposed_value=proposed,
+                                status=status,
+                                is_writable=t.is_writable,
+                                note=note,
+                            )
+                        )
+
+                for tag in op.scrub_gps.sensitive_tags:
+                    if tag in reported_tags:
+                        continue
+                    current_value = t.metadata.get(tag)
+                    present = current_value is not None and str(current_value).strip()
+                    if not present:
+                        items.append(
+                            ChangeItem(
+                                file_path=t.path,
+                                file_name=t.path.name,
+                                operation_type=op.op_type,
+                                tag=tag,
+                                current_value="(not present)",
+                                proposed_value="(not present)",
                                 status=(
-                                    ChangeStatus.BLOCKED
-                                    if blocked
-                                    else ChangeStatus.REMOVED
+                                    ChangeStatus.UNCHANGED
+                                    if t.is_writable else ChangeStatus.BLOCKED
                                 ),
                                 is_writable=t.is_writable,
                                 note=(
-                                    f"Read-only file: {group_label.lower()} cannot be removed."
-                                    if blocked
-                                    else f"This {group_label.lower()} field will be removed."
+                                    "Selected sensitive tag is not present in this file."
+                                    if t.is_writable else
+                                    "Read-only file; no metadata changes can be applied."
                                 ),
                             )
                         )
+                    else:
+                        reported_tags.add(tag)
+                        blocked = not t.is_writable or not _format_supported(
+                            t.path, SELECTIVE_REMOVAL_EXTENSIONS
+                        )
+                        items.append(
+                            ChangeItem(
+                                file_path=t.path,
+                                file_name=t.path.name,
+                                operation_type=op.op_type,
+                                tag=tag,
+                                current_value=str(current_value),
+                                proposed_value=str(current_value) if blocked else "(removed)",
+                                status=ChangeStatus.BLOCKED if blocked else ChangeStatus.REMOVED,
+                                is_writable=t.is_writable,
+                                note=(
+                                    "Unsupported format or read-only file."
+                                    if blocked else "Selected sensitive tag will be removed."
+                                ),
+                            )
+                        )
+
+                for group in sorted(SAFE_REMOVAL_GROUPS):
+                    group_selected = group in op.scrub_gps.metadata_groups
+                    group_tags = _selected_sensitive_group_tags(t.metadata, (group,))
+                    visible_group_tags = [tag for tag in group_tags if tag not in reported_tags]
+                    if not visible_group_tags:
+                        if group_selected and not group_tags:
+                            items.append(
+                                ChangeItem(
+                                    file_path=t.path,
+                                    file_name=t.path.name,
+                                    operation_type=op.op_type,
+                                    tag=f"{group}:all (No tags)",
+                                    current_value="(none)",
+                                    proposed_value="(none)",
+                                    status=ChangeStatus.UNCHANGED,
+                                    is_writable=t.is_writable,
+                                    note=f"No visible tags were found in selected {group} group.",
+                                )
+                            )
+                        continue
+                    for tag in visible_group_tags:
+                        reported_tags.add(tag)
+                        blocked = group_selected and (
+                            not t.is_writable
+                            or not _format_supported(t.path, SELECTIVE_REMOVAL_EXTENSIONS)
+                        )
+                        status = (
+                            ChangeStatus.BLOCKED if blocked or not t.is_writable else
+                            ChangeStatus.REMOVED if group_selected else ChangeStatus.UNCHANGED
+                        )
+                        current = str(t.metadata[tag])
+                        items.append(
+                            ChangeItem(
+                                file_path=t.path,
+                                file_name=t.path.name,
+                                operation_type=op.op_type,
+                                tag=tag,
+                                current_value=current,
+                                proposed_value=(
+                                    current if not group_selected or blocked else "(removed)"
+                                ),
+                                status=status,
+                                is_writable=t.is_writable,
+                                note=(
+                                    "Unsupported format or read-only file."
+                                    if blocked else
+                                    f"Selected {group} group field will be removed."
+                                    if group_selected else
+                                    "Read-only file; this metadata remains unchanged."
+                                    if not t.is_writable else
+                                    f"{group} group is not selected; this field remains."
+                                ),
+                            )
+                        )
+
+                icc_present = _metadata_has_icc(t.metadata)
+                if icc_present is True:
+                    if op.scrub_gps.remove_icc_profile:
+                        blocked = not t.is_writable or not _format_supported(
+                            t.path, ICC_WRITABLE_EXTENSIONS
+                        )
+                        status = ChangeStatus.BLOCKED if blocked else ChangeStatus.REMOVED
+                        proposed = "present" if blocked else "(removed)"
+                        note = (
+                            "ICC removal is unsupported for this format or file is read-only."
+                            if blocked else "Explicit ICC profile removal."
+                        )
+                    else:
+                        status = (
+                            ChangeStatus.UNCHANGED if t.is_writable else ChangeStatus.BLOCKED
+                        )
+                        proposed = "present"
+                        note = (
+                            "ICC profile is preserved by default; explicit removal is not selected."
+                            if t.is_writable else
+                            "Read-only file; ICC profile remains unchanged."
+                        )
+                    items.append(
+                        ChangeItem(
+                            file_path=t.path,
+                            file_name=t.path.name,
+                            operation_type=op.op_type,
+                            tag="ICC_Profile",
+                            current_value="present",
+                            proposed_value=proposed,
+                            status=status,
+                            is_writable=t.is_writable,
+                            note=note,
+                        )
+                    )
+                elif op.scrub_gps.remove_icc_profile:
+                    known_absent = icc_present is False
+                    items.append(
+                        ChangeItem(
+                            file_path=t.path,
+                            file_name=t.path.name,
+                            operation_type=op.op_type,
+                            tag="ICC_Profile",
+                            current_value="absent" if known_absent else "not confirmed",
+                            proposed_value="absent" if known_absent else "not confirmed",
+                            status=(
+                                ChangeStatus.UNCHANGED
+                                if known_absent and t.is_writable else ChangeStatus.BLOCKED
+                            ),
+                            is_writable=t.is_writable,
+                            note=(
+                                "The profile was inspected and is not present; no write is needed."
+                                if known_absent and t.is_writable else
+                                "ICC removal was selected but profile presence is not confirmed; "
+                                "inspect the embedded profile before writing."
+                            ),
+                        )
+                    )
+                else:
+                    items.append(
+                        ChangeItem(
+                            file_path=t.path,
+                            file_name=t.path.name,
+                            operation_type=op.op_type,
+                            tag="ICC_Profile",
+                            current_value="not confirmed",
+                            proposed_value="not changed",
+                            status=(
+                                ChangeStatus.UNCHANGED
+                                if t.is_writable else ChangeStatus.BLOCKED
+                            ),
+                            is_writable=t.is_writable,
+                            note=(
+                                "ICC profile presence is not confirmed in this metadata snapshot; "
+                                "no ICC change is scheduled."
+                                if t.is_writable else
+                                "Read-only file; ICC profile remains unchanged."
+                            ),
+                        )
+                    )
 
         elif op.op_type == OperationType.SHIFT_DATE and op.shift_date:
             date_tags = ["EXIF:DateTimeOriginal"]
@@ -700,6 +1128,212 @@ def build_change_plan(
                         )
                     )
 
+        elif op.op_type == OperationType.GEOTAG_GPX and op.gpx_geotag:
+            config: GpxGeotagConfig = op.gpx_geotag
+            track = None
+            track_error = ""
+            try:
+                track = parse_gpx_file(config.gpx_path)
+            except GpxError as error:
+                track_error = str(error)
+            for target in targets:
+                tag_prefix = "GPX match"
+                if not target.is_writable:
+                    blocked_reason = "Read-only file: GPX geotagging is blocked."
+                elif not _format_supported(target.path, GPS_WRITABLE_EXTENSIONS):
+                    blocked_reason = (
+                        f"GPX GPS writing is not enabled for {target.path.suffix or 'extensionless'} files; "
+                        "supported formats: JPEG, TIFF, DNG."
+                    )
+                elif track_error:
+                    blocked_reason = f"Invalid GPX source: {track_error}"
+                else:
+                    image_time, time_note = parse_capture_timestamp(target.metadata)
+                    if image_time is None:
+                        blocked_reason = time_note
+                    else:
+                        try:
+                            match = match_gpx_timestamp(
+                                track,
+                                image_time,
+                                time_offset_seconds=config.time_offset_seconds,
+                            )
+                        except GpxMatchError as error:
+                            blocked_reason = str(error)
+                        else:
+                            gps_config = ManualGpsConfig(
+                                match.latitude, match.longitude, match.elevation_m
+                            )
+                            # Reuse Engineer 1's canonical sign/reference mapping
+                            # for all preview fields. The actual write is performed
+                            # by ExifTool's documented -geotag/-geosync mechanism.
+                            gps_arguments = {
+                                argument.split("=", 1)[0][1:]: argument.split("=", 1)[1]
+                                for argument in build_gps_exiftool_arguments(gps_config)
+                            }
+                            current_lat = _current_signed_coordinate(target.metadata, "Latitude")
+                            current_lon = _current_signed_coordinate(target.metadata, "Longitude")
+                            fields = [
+                                ("GPS:GPSLatitude", _coordinate_display(current_lat, "latitude"), gps_arguments["GPS:GPSLatitude"]),
+                                ("GPS:GPSLatitudeRef", str(target.metadata.get("GPS:GPSLatitudeRef", "(missing)")), gps_arguments["GPS:GPSLatitudeRef"]),
+                                ("GPS:GPSLongitude", _coordinate_display(current_lon, "longitude"), gps_arguments["GPS:GPSLongitude"]),
+                                ("GPS:GPSLongitudeRef", str(target.metadata.get("GPS:GPSLongitudeRef", "(missing)")), gps_arguments["GPS:GPSLongitudeRef"]),
+                            ]
+                            if "GPS:GPSAltitude" in gps_arguments:
+                                fields.extend(
+                                    [
+                                        ("GPS:GPSAltitude", str(target.metadata.get("GPS:GPSAltitude", "(missing)")), gps_arguments["GPS:GPSAltitude"]),
+                                        ("GPS:GPSAltitudeRef", str(target.metadata.get("GPS:GPSAltitudeRef", "(missing)")), gps_arguments["GPS:GPSAltitudeRef"]),
+                                    ]
+                                )
+                            matched_time_text = match.timestamp.strftime("%Y:%m:%d %H:%M:%S")
+                            if match.timestamp.microsecond:
+                                matched_time_text += (
+                                    f".{match.timestamp.microsecond:06d}".rstrip("0")
+                                )
+                            date_text, _, time_text = matched_time_text.partition(" ")
+                            fields.extend(
+                                [
+                                    (
+                                        "GPS:GPSDateStamp",
+                                        str(target.metadata.get("GPS:GPSDateStamp", "(missing)")),
+                                        date_text,
+                                    ),
+                                    (
+                                        "GPS:GPSTimeStamp",
+                                        str(target.metadata.get("GPS:GPSTimeStamp", "(missing)")),
+                                        time_text,
+                                    ),
+                                ]
+                            )
+                            for tag, current, proposed in fields:
+                                items.append(
+                                    ChangeItem(
+                                        file_path=target.path,
+                                        file_name=target.path.name,
+                                        operation_type=op.op_type,
+                                        tag=tag,
+                                        current_value=current,
+                                        proposed_value=proposed,
+                                        status=ChangeStatus.MODIFIED,
+                                        is_writable=target.is_writable,
+                                        note=(
+                                            f"GPX timestamp match at {match.timestamp.isoformat()}; "
+                                            f"interpolated between {match.lower_point_time.isoformat()} and "
+                                            f"{match.upper_point_time.isoformat()} ({match.interpolation_fraction:.3f}). "
+                                            f"{time_note} GPS/camera offset: {config.time_offset_seconds:+.6g} seconds."
+                                        ),
+                                    )
+                                )
+                            continue
+                items.append(
+                    ChangeItem(
+                        file_path=target.path,
+                        file_name=target.path.name,
+                        operation_type=op.op_type,
+                        tag=tag_prefix,
+                        current_value="(not geotagged)",
+                        proposed_value="(blocked)",
+                        status=ChangeStatus.BLOCKED,
+                        is_writable=target.is_writable,
+                        note=blocked_reason,
+                    )
+                )
+
+        elif op.op_type == OperationType.SET_ICC_PROFILE and op.icc_profile:
+            config: ICCProfileConfig = op.icc_profile
+            source_error = ""
+            source_digest = config.profile_sha256
+            source_color_space: str | None = None
+            if config.source_kind is ICCProfileSourceKind.IMPORT_FILE:
+                try:
+                    _, profile_info = load_icc_profile_file(config.source_path)
+                    source_digest = profile_info.sha256
+                    source_color_space = profile_info.color_space.strip().upper()
+                except IccProfileError as error:
+                    source_error = str(error)
+            else:
+                if not config.source_path.is_file():
+                    source_error = f"ICC source image does not exist: {config.source_path}."
+                elif config.source_path.suffix.casefold() not in ICC_WRITABLE_EXTENSIONS:
+                    source_error = "The selected source image format is not enabled for ICC copy."
+                elif not any(
+                    key == "ICC_Profile" or key.startswith(("ICC_Profile:", "ICC-header:"))
+                    for key in config.source_metadata
+                ):
+                    source_error = (
+                        "The source metadata snapshot does not confirm an embedded ICC profile. "
+                        "Inspect the source with inspect_embedded_icc_profile before copying."
+                    )
+                elif not config.profile_sha256:
+                    source_error = (
+                        "The source ICC bytes have not been validated. Inspect the source with "
+                        "inspect_embedded_icc_profile and supply its SHA-256 digest before copying."
+                    )
+                else:
+                    raw_space = profile_color_space_from_metadata(config.source_metadata)
+                    source_color_space = raw_space.strip().upper() if raw_space else None
+            for target in targets:
+                target_color_space = infer_color_space(target.metadata)
+                incompatible_space = bool(
+                    source_color_space
+                    and target_color_space
+                    and source_color_space != target_color_space.strip().upper()
+                )
+                if source_error:
+                    status = ChangeStatus.BLOCKED
+                    note = source_error
+                elif not target.is_writable:
+                    status = ChangeStatus.BLOCKED
+                    note = "Read-only file: ICC profile cannot be replaced."
+                elif not _format_supported(target.path, ICC_WRITABLE_EXTENSIONS):
+                    status = ChangeStatus.BLOCKED
+                    note = (
+                        f"ICC profile writing is not enabled for {target.path.suffix or 'extensionless'} files; "
+                        "supported formats: JPEG, TIFF, PNG."
+                    )
+                elif incompatible_space:
+                    status = ChangeStatus.BLOCKED
+                    note = (
+                        f"ICC color-space mismatch: source profile is {source_color_space}, "
+                        f"but the target image is {target_color_space}. Select a compatible profile."
+                    )
+                else:
+                    status = ChangeStatus.MODIFIED
+                    compatibility_note = (
+                        f"Profile color space ({source_color_space}) matches the target image. "
+                        if source_color_space and target_color_space else
+                        "Pixel/profile color-space compatibility could not be fully confirmed from this metadata snapshot. "
+                    )
+                    note = (
+                        compatibility_note
+                        + "Replacing an ICC profile can change how colors are interpreted. "
+                        "The image pixel values are not color-converted."
+                    )
+                current_icc = _metadata_has_icc(target.metadata)
+                current_display = (
+                    "present" if current_icc is True else
+                    "absent" if current_icc is False else
+                    "not confirmed (the metadata snapshot may omit ICC data)"
+                )
+                proposed = (
+                    f"SHA256:{source_digest}" if source_digest else
+                    f"ICC profile from {config.source_path.name}"
+                )
+                items.append(
+                    ChangeItem(
+                        file_path=target.path,
+                        file_name=target.path.name,
+                        operation_type=op.op_type,
+                        tag="ICC_Profile",
+                        current_value=current_display,
+                        proposed_value=proposed if status is ChangeStatus.MODIFIED else current_display,
+                        status=status,
+                        is_writable=target.is_writable,
+                        note=note,
+                    )
+                )
+
         elif op.op_type == OperationType.SET_ORIENTATION and op.orientation:
             proposed = op.orientation.value
             for target in targets:
@@ -731,6 +1365,15 @@ def build_change_plan(
                         status=status, is_writable=target.is_writable, note=note,
                     )
                 )
+
+    if any(op.op_type is OperationType.SCRUB_GPS and op.scrub_gps for op in operations):
+        warnings.append(
+            "Selective metadata removal is not secure sanitization. ExifTool _original backups may retain the original sensitive metadata."
+        )
+    if any(op.op_type is OperationType.SET_ICC_PROFILE for op in operations):
+        warnings.append(
+            "Replacing an ICC profile can change how colors are interpreted; MetaLens does not convert image pixel values as part of this operation."
+        )
 
     removal_scope = build_removal_scope(targets, operations)
     for scope_item in removal_scope:

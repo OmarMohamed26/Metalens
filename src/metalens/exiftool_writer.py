@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 from typing import TypeAlias
 
+from metalens.icc_profiles import IccProfileError, parse_icc_profile
 from metalens.metadata import format_metadata_value, parse_metadata_json
 from metalens.operations import (
     BatchExecutionReport,
@@ -67,13 +68,68 @@ def _read_back_metadata(binary: str, target: Path) -> dict[str, object]:
     return records[0].tags
 
 
+def _read_back_icc_profile(binary: str, target: Path) -> bytes:
+    """Read the embedded ICC profile as binary for exact post-write checks."""
+    process = subprocess.run(
+        [binary, "-icc_profile", "-b", "--", str(target)],
+        capture_output=True,
+        check=False,
+    )
+    if process.returncode != 0:
+        details = process.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(details or "ExifTool could not read back the ICC profile.")
+    return process.stdout
+
+
+def _gps_time_stamp_matches(actual: object, expected: str) -> bool:
+    """Compare ExifTool's rational GPS time array or formatted text."""
+    if isinstance(actual, (list, tuple)) and len(actual) == 3:
+        parts = actual
+    elif isinstance(actual, str):
+        normalized = actual.strip().strip("[](){}")
+        parts = normalized.replace(",", " ").replace(":", " ").split()
+    else:
+        return False
+    if len(parts) != 3:
+        return False
+    try:
+        actual_values = [float(part) for part in parts]
+        expected_values = [float(part) for part in expected.split(":")]
+    except (TypeError, ValueError):
+        return False
+    if len(expected_values) != 3:
+        return False
+    if not all(value == value and abs(value) != float("inf") for value in actual_values):
+        return False
+    return (
+        actual_values[0] == expected_values[0]
+        and actual_values[1] == expected_values[1]
+        and abs(actual_values[2] - expected_values[2]) <= 0.001
+    )
+
+
 def _verify_planned_changes(
     target: Path,
     items: list[ChangeItem],
     metadata: dict[str, object],
+    exiftool_binary: str | None = None,
 ) -> list[str]:
     """Return verification discrepancies for the planned fields of one file."""
     problems: list[str] = []
+    icc_items = [
+        item for item in items
+        if item.file_path == target and item.tag == "ICC_Profile"
+        and item.status in (ChangeStatus.MODIFIED, ChangeStatus.REMOVED)
+    ]
+    icc_bytes: bytes | None = None
+    if icc_items:
+        if not exiftool_binary:
+            problems.append("ICC profile read-back was not configured.")
+        else:
+            try:
+                icc_bytes = _read_back_icc_profile(exiftool_binary, target)
+            except (OSError, RuntimeError, ValueError) as error:
+                problems.append(f"ICC profile read-back failed: {error}")
     for item in items:
         if item.file_path != target or item.status not in (
             ChangeStatus.MODIFIED,
@@ -81,7 +137,36 @@ def _verify_planned_changes(
         ):
             continue
 
+        if item.tag == "ICC_Profile":
+            if icc_bytes is None:
+                continue
+            if item.status is ChangeStatus.REMOVED:
+                if icc_bytes:
+                    problems.append("ICC_Profile is still present after removal.")
+                continue
+            if not icc_bytes:
+                problems.append("ICC_Profile is missing after the write.")
+                continue
+            try:
+                actual_profile = parse_icc_profile(icc_bytes)
+            except IccProfileError as error:
+                problems.append(f"ICC_Profile could not be validated after the write: {error}")
+                continue
+            if item.proposed_value.startswith("SHA256:"):
+                expected_digest = item.proposed_value.partition(":")[2].casefold()
+                if actual_profile.sha256.casefold() != expected_digest:
+                    problems.append(
+                        "ICC_Profile SHA-256 read-back does not match the selected source profile."
+                    )
+            continue
+
         actual = metadata.get(item.tag)
+        if item.tag == "GPS:GPSTimeStamp":
+            if not _gps_time_stamp_matches(actual, item.proposed_value):
+                problems.append(
+                    f"{item.tag} read back as {actual!r}, expected {item.proposed_value!r}"
+                )
+            continue
         if item.status is ChangeStatus.REMOVED:
             if actual is not None and str(actual).strip():
                 problems.append(f"{item.tag} is still present")
@@ -208,7 +293,9 @@ def execute_change_plan(
             all_stderr.append(f"[{target.path.name}] {error}")
             continue
 
-        discrepancies = _verify_planned_changes(target.path, plan.items, readback)
+        discrepancies = _verify_planned_changes(
+            target.path, plan.items, readback, exiftool_binary=binary
+        )
         if discrepancies:
             detail = "Post-write verification failed: " + "; ".join(discrepancies)
             per_file_outcomes[target.path] = (

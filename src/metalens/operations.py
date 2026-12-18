@@ -15,6 +15,8 @@ class OperationType(str, Enum):
     ADVANCED_METADATA = "advanced_metadata"
     SET_GPS = "set_gps"
     SET_ORIENTATION = "set_orientation"
+    GEOTAG_GPX = "geotag_gpx"
+    SET_ICC_PROFILE = "set_icc_profile"
 
 
 class ChangeStatus(str, Enum):
@@ -40,6 +42,20 @@ class CopyrightConfig:
     )
 
 
+SAFE_REMOVAL_GROUPS = frozenset(
+    {
+        "IPTC",
+        "XMP-dc",
+        "XMP-exif",
+        "XMP-iptcCore",
+        "XMP-iptcExt",
+        "XMP-photoshop",
+        "XMP-xmp",
+        "XMP-xmpRights",
+    }
+)
+
+
 @dataclass(frozen=True)
 class ScrubGpsConfig:
     remove_gps: bool = True
@@ -47,6 +63,97 @@ class ScrubGpsConfig:
     remove_iptc_location: bool = (
         False  # M2-F02: Explicit separate control for IPTC City/Country/Sub-location
     )
+    remove_xmp_location: bool = False
+    sensitive_tags: tuple[str, ...] = ()
+    metadata_groups: tuple[str, ...] = ()
+    remove_icc_profile: bool = False
+
+    def __post_init__(self) -> None:
+        for name in (
+            "remove_gps",
+            "remove_camera_serial",
+            "remove_iptc_location",
+            "remove_xmp_location",
+            "remove_icc_profile",
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a boolean.")
+        if not isinstance(self.sensitive_tags, tuple) or not all(
+            isinstance(tag, str) for tag in self.sensitive_tags
+        ):
+            raise ValueError("sensitive_tags must be a tuple of exact ExifTool tag names.")
+        if len(set(self.sensitive_tags)) != len(self.sensitive_tags):
+            raise ValueError("sensitive_tags must not contain duplicate tag names.")
+        for tag in self.sensitive_tags:
+            group, separator, name = tag.partition(":")
+            if (
+                not separator
+                or not group
+                or not name
+                or "*" in tag
+                or "?" in tag
+                or "=" in tag
+                or name.casefold() == "all"
+                or any(character.isspace() for character in tag)
+                or group.casefold() in {
+                    "file", "system", "composite", "exiftool", "makernotes",
+                    "icc_profile", "icc-header",
+                }
+            ):
+                raise ValueError(f"Unsafe or invalid selected sensitive tag: {tag!r}.")
+        if not isinstance(self.metadata_groups, tuple) or not all(
+            isinstance(group, str) for group in self.metadata_groups
+        ):
+            raise ValueError("metadata_groups must be a tuple of supported ExifTool groups.")
+        if len(set(self.metadata_groups)) != len(self.metadata_groups):
+            raise ValueError("metadata_groups must not contain duplicate group names.")
+        unsupported = set(self.metadata_groups) - SAFE_REMOVAL_GROUPS
+        if unsupported:
+            raise ValueError(
+                "Unsupported or unsafe metadata groups: " + ", ".join(sorted(unsupported))
+            )
+
+
+@dataclass(frozen=True)
+class GpxGeotagConfig:
+    gpx_path: Path
+    time_offset_seconds: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.gpx_path, Path):
+            raise ValueError("gpx_path must be a pathlib.Path.")
+        if (
+            isinstance(self.time_offset_seconds, bool)
+            or not isinstance(self.time_offset_seconds, (int, float))
+            or not math.isfinite(float(self.time_offset_seconds))
+        ):
+            raise ValueError("time_offset_seconds must be a finite number of seconds.")
+
+
+class ICCProfileSourceKind(str, Enum):
+    IMPORT_FILE = "import_file"
+    COPY_FROM_FILE = "copy_from_file"
+
+
+@dataclass(frozen=True)
+class ICCProfileConfig:
+    source_path: Path
+    source_kind: ICCProfileSourceKind = ICCProfileSourceKind.IMPORT_FILE
+    source_metadata: dict[str, object] = field(default_factory=dict)
+    profile_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source_path, Path):
+            raise ValueError("source_path must be a pathlib.Path.")
+        if not isinstance(self.source_kind, ICCProfileSourceKind):
+            raise ValueError("source_kind must be an ICCProfileSourceKind value.")
+        if not isinstance(self.source_metadata, dict):
+            raise ValueError("source_metadata must be a metadata dictionary.")
+        if self.profile_sha256 is not None and (
+            len(self.profile_sha256) != 64
+            or any(character not in "0123456789abcdefABCDEF" for character in self.profile_sha256)
+        ):
+            raise ValueError("profile_sha256 must be a 64-character hexadecimal SHA-256 digest.")
 
 
 @dataclass(frozen=True)
@@ -123,6 +230,8 @@ class Operation:
     shift_date: ShiftDateConfig | None = None
     manual_gps: ManualGpsConfig | None = None
     orientation: OrientationConfig | None = None
+    gpx_geotag: GpxGeotagConfig | None = None
+    icc_profile: ICCProfileConfig | None = None
     extension_config: object | None = None
 
     def __post_init__(self) -> None:
@@ -130,6 +239,10 @@ class Operation:
             raise ValueError("SET_GPS requires a ManualGpsConfig.")
         if self.op_type is OperationType.SET_ORIENTATION and self.orientation is None:
             raise ValueError("SET_ORIENTATION requires an OrientationConfig.")
+        if self.op_type is OperationType.GEOTAG_GPX and self.gpx_geotag is None:
+            raise ValueError("GEOTAG_GPX requires a GpxGeotagConfig.")
+        if self.op_type is OperationType.SET_ICC_PROFILE and self.icc_profile is None:
+            raise ValueError("SET_ICC_PROFILE requires an ICCProfileConfig.")
 
 
 @dataclass(frozen=True)
