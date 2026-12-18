@@ -77,7 +77,7 @@ def test_results_view_displays_execution_status_reasons_and_output(qtbot, tmp_pa
     unchanged_path = path.with_name("unchanged.jpg")
     failed_path = path.with_name("failed.jpg")
 
-    def fake_execute(_plan):
+    def fake_execute(_plan, exiftool_path=None):
         return BatchExecutionReport(
             attempted_count=3,
             changed_count=1,
@@ -126,7 +126,7 @@ def test_results_view_displays_execution_status_reasons_and_output(qtbot, tmp_pa
         "FAILED",
     ]
     assert dialog.result_table.item(2, 2).text() == "Permission denied"
-    assert dialog.result_command.text().startswith("exiftool")
+    assert dialog.result_command.toPlainText().startswith("exiftool")
     assert "permission denied" in dialog.raw_output.text()
 
 

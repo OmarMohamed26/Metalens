@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import stat
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -31,9 +32,19 @@ IPTC_LOCATION_TAGS = (
 
 def check_file_writable(path: Path) -> bool:
     """Check whether the file exists and is writable by the current user."""
-    if not path.exists() or not path.is_file():
+    try:
+        file_stat = path.stat()
+    except OSError:
         return False
-    return os.access(path, os.W_OK)
+    if not stat.S_ISREG(file_stat.st_mode):
+        return False
+
+    # os.access() alone reports writable for a root process even when every
+    # write bit is cleared. Treat that file as ineligible in the UI as well.
+    has_write_bit = bool(
+        file_stat.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+    )
+    return has_write_bit and os.access(path, os.W_OK)
 
 
 def _get_tag_value(metadata: dict[str, Any], candidates: tuple[str, ...]) -> str:
@@ -67,51 +78,101 @@ def _shift_exif_timestamp(raw_value: str, hours: int, minutes: int) -> str | Non
         return None
 
 
-def build_exiftool_args(
-    operations: list[Operation], targets: list[FileTarget]
-) -> list[str]:
-    """Construct exact ExifTool CLI arguments without executing them."""
-    args: list[str] = ["exiftool"]
+def build_exiftool_invocations(
+    operations: list[Operation],
+    targets: list[FileTarget],
+    items: list[ChangeItem],
+) -> dict[Path, list[list[str]]]:
+    """Build the exact per-file write commands represented by the preview.
 
-    for op in operations:
-        if op.op_type == OperationType.SET_COPYRIGHT and op.copyright:
-            val = op.copyright.value
-            if op.copyright.overwrite_existing:
-                args.append(f"-EXIF:Copyright={val}")
-            else:
-                # Only set if tag does not already exist
-                args.append(f"-EXIF:Copyright<={val}")
-
-        elif op.op_type == OperationType.SCRUB_GPS and op.scrub_gps:
-            if op.scrub_gps.remove_gps:
-                args.append("-GPS:all=")
-            if op.scrub_gps.remove_camera_serial:
-                args.extend(["-EXIF:SerialNumber=", "-EXIF:BodySerialNumber="])
-            if op.scrub_gps.remove_iptc_location:
-                args.extend(
-                    [
-                        "-IPTC:City=",
-                        "-IPTC:Country-PrimaryLocationName=",
-                        "-IPTC:Country-PrimaryLocationCode=",
-                        "-IPTC:Sub-location=",
-                        "-IPTC:Province-State=",
-                    ]
-                )
-
-        elif op.op_type == OperationType.SHIFT_DATE and op.shift_date:
-            total_minutes = op.shift_date.hours * 60 + op.shift_date.minutes
-            sign = "+=" if total_minutes >= 0 else "-="
-            abs_mins = abs(total_minutes)
-            h, m = divmod(abs_mins, 60)
-            offset_str = f"0:0:0 {h:02d}:{m:02d}:00"
-            args.append(f"-EXIF:DateTimeOriginal{sign}{offset_str}")
-            if op.shift_date.include_create_date:
-                args.append(f"-EXIF:CreateDate{sign}{offset_str}")
+    A fill-empty copyright write uses ExifTool's ``-if`` condition in its own
+    invocation. Keeping it separate prevents that condition from suppressing
+    unrelated operations (for example, a date shift) on the same file.
+    """
+    invocations_by_file: dict[Path, list[list[str]]] = {}
 
     for target in targets:
-        args.append(str(target.path))
+        target_items = [item for item in items if item.file_path == target.path]
+        actionable_items = [
+            item
+            for item in target_items
+            if item.status in (ChangeStatus.MODIFIED, ChangeStatus.REMOVED)
+        ]
+        if not target.is_writable or not actionable_items:
+            invocations_by_file[target.path] = []
+            continue
 
-    return args
+        regular_args: list[str] = []
+        conditional_copyright_args: list[str] = []
+
+        for operation in operations:
+            operation_items = [
+                item for item in actionable_items if item.operation_type == operation.op_type
+            ]
+
+            if operation.op_type is OperationType.SET_COPYRIGHT and operation.copyright:
+                if not any(item.tag == "EXIF:Copyright" for item in operation_items):
+                    continue
+                assignment = f"-EXIF:Copyright={operation.copyright.value}"
+                if operation.copyright.overwrite_existing:
+                    regular_args.append(assignment)
+                else:
+                    # ExifTool's '<=' copies a tag value from an external file;
+                    # it is not a conditional literal assignment. The -if guard
+                    # is scoped to this dedicated invocation only.
+                    conditional_copyright_args.extend(
+                        ["-if", "not $EXIF:Copyright", assignment]
+                    )
+
+            elif operation.op_type is OperationType.SHIFT_DATE and operation.shift_date:
+                total_minutes = (
+                    operation.shift_date.hours * 60 + operation.shift_date.minutes
+                )
+                if total_minutes == 0:
+                    continue
+                sign = "+=" if total_minutes > 0 else "-="
+                hours, minutes = divmod(abs(total_minutes), 60)
+                offset = f"0:0:0 {hours:02d}:{minutes:02d}:00"
+                for item in operation_items:
+                    if item.tag in {"EXIF:DateTimeOriginal", "EXIF:CreateDate"}:
+                        regular_args.append(f"-{item.tag}{sign}{offset}")
+
+            elif operation.op_type is OperationType.SCRUB_GPS and operation.scrub_gps:
+                removed_tags = {item.tag for item in operation_items}
+                if operation.scrub_gps.remove_gps and any(
+                    tag.startswith(("GPS:", "Composite:GPS")) for tag in removed_tags
+                ):
+                    regular_args.append("-GPS:all=")
+
+                if operation.scrub_gps.remove_camera_serial:
+                    regular_args.extend(
+                        f"-{tag}="
+                        for tag in ("EXIF:SerialNumber", "EXIF:BodySerialNumber")
+                        if tag in removed_tags
+                    )
+
+                if operation.scrub_gps.remove_iptc_location:
+                    regular_args.extend(
+                        f"-{tag}="
+                        for tag in IPTC_LOCATION_TAGS
+                        if tag in removed_tags
+                    )
+
+        commands: list[list[str]] = []
+        if regular_args:
+            commands.append(["exiftool", *regular_args, "--", str(target.path)])
+        if conditional_copyright_args:
+            commands.append(
+                [
+                    "exiftool",
+                    *conditional_copyright_args,
+                    "--",
+                    str(target.path),
+                ]
+            )
+        invocations_by_file[target.path] = commands
+
+    return invocations_by_file
 
 
 def build_removal_scope(
@@ -421,15 +482,21 @@ def build_change_plan(
         if scope_item.warning:
             warnings.append(scope_item.warning)
 
-    cmd_args = build_exiftool_args(operations, targets)
-    cmd_display = " ".join(shlex.quote(arg) for arg in cmd_args)
+    command_invocations = build_exiftool_invocations(operations, targets, items)
+    command_lines = []
+    for target in targets:
+        commands = command_invocations[target.path]
+        if commands:
+            rendered = "  |  ".join(shlex.join(command) for command in commands)
+            command_lines.append(f"{target.path.name}: {rendered}")
+    cmd_display = "\n".join(command_lines) or "No ExifTool write invocation is required."
 
     return ChangePlan(
         targets=targets,
         operations=operations,
         items=items,
         removal_scope=removal_scope,
-        command_args=cmd_args,
+        command_invocations=command_invocations,
         command_display=cmd_display,
         warnings=warnings,
     )

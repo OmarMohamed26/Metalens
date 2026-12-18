@@ -10,6 +10,8 @@ class OperationType(str, Enum):
     SET_COPYRIGHT = "set_copyright"
     SCRUB_GPS = "scrub_gps"
     SHIFT_DATE = "shift_date"
+    CORE_METADATA = "core_metadata"
+    ADVANCED_METADATA = "advanced_metadata"
 
 
 class ChangeStatus(str, Enum):
@@ -22,7 +24,9 @@ class ChangeStatus(str, Enum):
 class ExecutionStatus(str, Enum):
     CHANGED = "CHANGED"
     UNCHANGED = "UNCHANGED"
+    SKIPPED = "SKIPPED"
     FAILED = "FAILED"
+    VERIFICATION_FAILED = "VERIFICATION_FAILED"
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,7 @@ class Operation:
     copyright: CopyrightConfig | None = None
     scrub_gps: ScrubGpsConfig | None = None
     shift_date: ShiftDateConfig | None = None
+    extension_config: object | None = None
 
 
 @dataclass(frozen=True)
@@ -102,7 +107,7 @@ class ChangePlan:
     operations: list[Operation]
     items: list[ChangeItem]
     removal_scope: list[RemovalScopeItem]
-    command_args: list[str]
+    command_invocations: dict[Path, list[list[str]]]
     command_display: str
     warnings: list[str]
 
@@ -135,7 +140,7 @@ class ExecutionResult:
 class BatchExecutionReport:
     """Reconciled batch outcome summary for Screen 5."""
 
-    attempted_count: int  # M2-F06: Clearer label than 'Processed'
+    attempted_count: int
     changed_count: int
     unchanged_count: int
     failed_count: int
@@ -146,3 +151,9 @@ class BatchExecutionReport:
     raw_stdout: str
     raw_stderr: str
     backup_note: str
+    selected_count: int = 0
+    eligible_count: int = 0
+    actionable_count: int = 0
+    invocation_count: int = 0
+    skipped_count: int = 0
+    verification_failed_count: int = 0
