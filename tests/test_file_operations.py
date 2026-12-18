@@ -22,10 +22,12 @@ from metalens.file_operations import (
 )
 from metalens.operations import (
     BatchExecutionReport,
+    ChangeItem,
     ChangeStatus,
     ExecutionResult,
     ExecutionStatus,
     FileTarget,
+    OperationType,
 )
 
 
@@ -87,6 +89,20 @@ def test_missing_metadata_block_skip_and_fallback_policies(tmp_path: Path) -> No
         ),
     )
     assert fallback.path_changes[0].destination_path.name == "undated.jpg"
+
+
+def test_missing_metadata_skip_is_reported_as_skipped_not_unchanged(tmp_path: Path) -> None:
+    source = _target(tmp_path / "missing.jpg", {})
+    plan = build_rename_plan(
+        [source],
+        RenameTemplateConfig(missing_value_policy=MissingValuePolicy.SKIP),
+    )
+
+    report = execute_path_changes(plan, confirmed=True)
+
+    assert report.results[0].status is ExecutionStatus.SKIPPED
+    assert source.path.exists()
+    assert list(tmp_path.iterdir()) == [source.path]
 
 
 def test_invalid_and_timezone_ambiguous_capture_times_require_policy(tmp_path: Path) -> None:
@@ -528,6 +544,67 @@ def test_failed_metadata_stage_prevents_file_move_and_preserves_mapping(tmp_path
     assert final_path.exists() and not source.path.exists()
     assert moved.path_mappings[0].destination_path == final_path
     assert moved.results[0].backup_path == tmp_path / "before.jpg_original"
+
+
+def test_blocked_metadata_field_prevents_move_even_when_another_write_succeeded(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    from metalens.operations import Operation, ScrubGpsConfig
+
+    source = _target(tmp_path / "before.jpg", {"EXIF:Artist": "A"})
+    metadata_plan = build_change_plan(
+        [source],
+        [Operation(OperationType.SCRUB_GPS, scrub_gps=ScrubGpsConfig())],
+    )
+    path_plan = build_rename_plan(
+        [source], RenameTemplateConfig(filename_template="{source_stem}_new")
+    )
+    combined = merge_path_changes(metadata_plan, path_plan)
+    blocked_item = ChangeItem(
+        file_path=source.path,
+        file_name=source.path.name,
+        operation_type=OperationType.SET_ORIENTATION,
+        tag="EXIF:Orientation",
+        current_value="(unsupported)",
+        proposed_value="6",
+        status=ChangeStatus.BLOCKED,
+        is_writable=True,
+        note="This file format does not support orientation writes.",
+    )
+    combined = replace(combined, items=[blocked_item])
+    successful_metadata = BatchExecutionReport(
+        attempted_count=1,
+        changed_count=1,
+        unchanged_count=0,
+        failed_count=0,
+        predicted_change_files=1,
+        results=[
+            ExecutionResult(
+                file_path=source.path,
+                file_name=source.path.name,
+                status=ExecutionStatus.CHANGED,
+                summary="Another metadata field was written and verified.",
+            )
+        ],
+        command_display="metadata write",
+        output_directory=tmp_path,
+        raw_stdout="",
+        raw_stderr="",
+        backup_note="",
+    )
+
+    report = execute_path_changes(
+        combined,
+        confirmed=True,
+        metadata_report=successful_metadata,
+    )
+
+    assert source.path.exists()
+    assert not (tmp_path / "before_new.jpg").exists()
+    assert report.results[0].status is ExecutionStatus.SKIPPED
+    assert "blocked during preview" in report.results[0].summary
 
 
 def test_both_copies_are_reported_when_source_and_destination_cannot_be_removed(

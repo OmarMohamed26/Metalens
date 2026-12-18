@@ -315,17 +315,25 @@ class ChangePlan:
 
     @property
     def planned_change_count(self) -> int:
-        return sum(
+        metadata_changes = sum(
             1
             for item in self.items
             if item.status in (ChangeStatus.MODIFIED, ChangeStatus.REMOVED)
         )
+        path_changes = sum(
+            1 for change in self.path_changes if change.status is ChangeStatus.MODIFIED
+        )
+        return metadata_changes + path_changes
 
     @property
     def blocked_file_count(self) -> int:
         blocked_paths = {
             item.file_path for item in self.items if item.status is ChangeStatus.BLOCKED
         }
+        blocked_paths.update(
+            change.source_path for change in self.path_changes
+            if change.status is ChangeStatus.BLOCKED
+        )
         blocked_paths.update(target.path for target in self.targets if not target.is_writable)
         return len(blocked_paths)
 

@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 
 from metalens.column_filter import ColumnFilterDialog
 from metalens.exiftool import find_exiftool, installation_instructions
+from metalens.file_operations import application_refresh_mapping
 from metalens.metadata import (
     GroupingPolicy,
     MetadataFile,
@@ -373,7 +374,7 @@ class MainWindow(QMainWindow):
         self.selection_summary_label.setFont(summary_font)
         self.selection_summary_label.setAccessibleName("Selection summary")
         self.batch_hint_label = QLabel(
-            "Batch edit: set copyright, shift dates, or remove GPS data. You preview every change before anything is written."
+            "Batch edit: update metadata and keywords, adjust dates or location, manage color profiles and privacy, or organize files. Preview every change before anything is written."
         )
         self.batch_hint_label.setWordWrap(True)
         self.batch_hint_label.setForegroundRole(QPalette.ColorRole.PlaceholderText)
@@ -1127,12 +1128,26 @@ class MainWindow(QMainWindow):
         if not fresh:
             self.status_label.setText("Could not read these files from disk, so they cannot be edited.")
             return
-        dialog = BatchWorkflowDialog(list(fresh.values()), self, preselected=scoped)
+        dialog = BatchWorkflowDialog(
+            list(fresh.values()),
+            self,
+            preselected=scoped,
+            exiftool_path=self.exiftool_path,
+        )
         dialog.exec()
         if dialog.report is not None:
+            path_mapping = application_refresh_mapping(dialog.report)
+            if path_mapping:
+                self.metadata_records = [
+                    MetadataFile(
+                        path=str(path_mapping.get(Path(record.path), Path(record.path))),
+                        tags=dict(record.tags),
+                    )
+                    for record in self.metadata_records
+                ]
             fresh = self._read_fresh(self.metadata_records)
         self._populate_metadata_table(
-            [fresh.get(Path(rec.path), rec) for rec in self.metadata_records]
+            [fresh.get(Path(record.path), record) for record in self.metadata_records]
         )
         stale = sum(Path(rec.path) not in fresh for rec in self.metadata_records)
         self.status_label.setText(

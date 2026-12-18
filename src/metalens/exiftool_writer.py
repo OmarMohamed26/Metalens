@@ -5,6 +5,10 @@ import subprocess
 from pathlib import Path
 from typing import TypeAlias
 
+from metalens.core_metadata_operations import (
+    plan_core_metadata_changes,
+    verify_core_metadata_changes,
+)
 from metalens.icc_profiles import IccProfileError, parse_icc_profile
 from metalens.metadata import format_metadata_value, parse_metadata_json
 from metalens.operations import (
@@ -293,9 +297,27 @@ def execute_change_plan(
             all_stderr.append(f"[{target.path.name}] {error}")
             continue
 
+        core_operations = [
+            operation for operation in plan.operations
+            if operation.op_type.value == "core_metadata"
+        ]
+        standard_items = [
+            item for item in plan.items if item.operation_type.value != "core_metadata"
+        ]
         discrepancies = _verify_planned_changes(
-            target.path, plan.items, readback, exiftool_binary=binary
+            target.path, standard_items, readback, exiftool_binary=binary
         )
+        target_record = next(
+            target_item for target_item in plan.targets if target_item.path == target.path
+        )
+        for operation in core_operations:
+            # Re-plan per operation so multiple core configs in one batch are
+            # verified independently rather than cross-applying each config to
+            # every CORE_METADATA row.
+            operation_items = plan_core_metadata_changes(operation, [target_record])
+            discrepancies.extend(
+                verify_core_metadata_changes(operation, target_record, operation_items, readback)
+            )
         if discrepancies:
             detail = "Post-write verification failed: " + "; ".join(discrepancies)
             per_file_outcomes[target.path] = (

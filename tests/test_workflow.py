@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtWidgets import QLineEdit
+
 from metalens.metadata import MetadataFile
 from metalens.operations import (
     BatchExecutionReport,
@@ -116,16 +118,17 @@ def test_results_view_displays_execution_status_reasons_and_output(qtbot, tmp_pa
     monkeypatch.setattr("metalens.workflow.execute_change_plan", fake_execute)
     dialog._execute()
 
-    assert dialog.pages.currentIndex() == 3
-    assert "Changed: 1" in dialog.result_summary.text()
-    assert "Unchanged: 1" in dialog.result_summary.text()
-    assert "Failed: 1" in dialog.result_summary.text()
+    qtbot.waitUntil(lambda: dialog.pages.currentIndex() == 3, timeout=5000)
+    qtbot.waitUntil(lambda: dialog._execution_thread is None, timeout=5000)
+    assert "1 changed" in dialog.result_summary.text()
+    assert "1 unchanged" in dialog.result_summary.text()
+    assert "1 failed" in dialog.result_summary.text()
     assert [dialog.result_table.item(row, 1).text() for row in range(3)] == [
         "CHANGED",
         "UNCHANGED",
         "FAILED",
     ]
-    assert dialog.result_table.item(2, 2).text() == "Permission denied"
+    assert "Permission denied" in dialog.result_table.item(2, 2).text()
     assert dialog.result_command.text().startswith("exiftool")
     assert "permission denied" in dialog.raw_output.text()
 
@@ -143,3 +146,87 @@ def test_ineligible_file_is_not_shown_as_a_predicted_change(qtbot, tmp_path) -> 
     dialog._show_confirmation()
     assert "ineligible: not writable" in dialog.confirm_summary.text()
     assert not dialog.execute_button.isEnabled()
+
+
+
+def test_extended_controls_are_contextual(qtbot, tmp_path) -> None:
+    dialog = _dialog(qtbot, tmp_path, {"EXIF:DateTimeOriginal": "2026:05:06 10:11:12"})
+    panel = dialog.extended_panel
+
+    assert panel.tabs.count() == 5
+    assert panel.manual_gps_group.isHidden()
+    panel.gps_mode.setCurrentIndex(1)
+    assert not panel.manual_gps_group.isHidden()
+    panel.gps_mode.setCurrentIndex(2)
+    assert not panel.gpx_group.isHidden()
+
+    assert panel.icc_import_group.isHidden()
+    panel.icc_mode.setCurrentIndex(1)
+    assert not panel.icc_import_group.isHidden()
+
+    assert panel.group_checks
+    assert panel.advanced_ack.isHidden()
+    panel.advanced_enabled.setChecked(True)
+    assert not panel.advanced_ack.isHidden()
+
+    panel.path_mode.setCurrentIndex(1)
+    assert not panel.rename_template.isHidden()
+    assert panel.directory_template.isHidden()
+    panel.path_mode.setCurrentIndex(2)
+    assert not panel.destination_root_row.isHidden()
+    assert panel.rename_template.isHidden()
+
+
+def test_core_metadata_editor_uses_dedicated_preview_planner(qtbot, tmp_path) -> None:
+    dialog = _dialog(qtbot, tmp_path, {})
+    panel = dialog.extended_panel
+    controls = panel.field_controls["title"]
+    controls.enabled.setChecked(True)
+    assert isinstance(controls.editor, QLineEdit)
+    controls.editor.setText("A descriptive title")
+
+    dialog._make_plan()
+
+    assert dialog.pages.currentIndex() == 1
+    core_items = [
+        item for item in dialog.plan.items
+        if item.operation_type.value == "core_metadata"
+    ]
+    assert {item.tag for item in core_items} == {"XMP-dc:Title", "IPTC:ObjectName"}
+    assert all(item.status.value == "MODIFIED" for item in core_items)
+    assert "A descriptive title" in dialog.plan.command_display
+
+
+def test_metadata_rename_is_previewed_and_counts_as_actionable(qtbot, tmp_path) -> None:
+    dialog = _dialog(qtbot, tmp_path, {})
+    panel = dialog.extended_panel
+    panel.path_mode.setCurrentIndex(1)
+    panel.rename_template.setText("{source_stem}_organized")
+
+    dialog._make_plan()
+
+    assert dialog.pages.currentIndex() == 1
+    assert len(dialog.plan.path_changes) == 1
+    assert dialog.plan.path_changes[0].destination_path.name == "sample_organized.jpg"
+    assert dialog.plan.planned_change_count == 1
+    assert dialog.change_table.rowCount() == 1
+    assert "sample_organized.jpg" in dialog.change_table.item(0, 3).text()
+
+    dialog._show_confirmation()
+    dialog.confirm_ack.setChecked(True)
+    assert dialog.execute_button.isEnabled()
+    assert "Expected path changes: 1" in dialog.confirm_summary.text()
+
+
+def test_core_editor_blocks_overlapping_logical_fields(qtbot, tmp_path) -> None:
+    dialog = _dialog(qtbot, tmp_path, {})
+    panel = dialog.extended_panel
+    panel.field_controls["creator"].enabled.setChecked(True)
+    panel.field_controls["creator"].editor.setText("One creator")
+    panel.field_controls["photographer"].enabled.setChecked(True)
+    panel.field_controls["photographer"].editor.setText("A different photographer")
+
+    dialog._make_plan()
+
+    assert dialog.pages.currentIndex() == 0
+    assert "both map to" in dialog.setup_error.text()

@@ -1013,6 +1013,9 @@ def execute_path_changes(
         if metadata_report is not None
         else {}
     )
+    blocked_metadata_paths = {
+        item.file_path for item in plan.items if item.status is ChangeStatus.BLOCKED
+    }
 
     change_by_source = {change.source_path: change for change in plan.path_changes}
     for target in plan.targets:
@@ -1031,7 +1034,9 @@ def execute_path_changes(
 
         if metadata_report is not None:
             metadata_result = metadata_outcomes.get(target.path)
-            if metadata_result is None or metadata_result.status not in {
+            if target.path in blocked_metadata_paths:
+                reason = "At least one selected metadata operation was blocked during preview."
+            elif metadata_result is None or metadata_result.status not in {
                 ExecutionStatus.CHANGED,
                 ExecutionStatus.UNCHANGED,
             }:
@@ -1040,6 +1045,9 @@ def execute_path_changes(
                     if metadata_result is not None
                     else "No metadata execution result was returned."
                 )
+            else:
+                reason = ""
+            if reason:
                 outcomes[target.path] = (
                     ExecutionStatus.SKIPPED,
                     f"Path change skipped because the metadata stage did not complete successfully: {reason}",
@@ -1062,14 +1070,11 @@ def execute_path_changes(
             )
             continue
         if change.status is ChangeStatus.UNCHANGED or _path_key(change.source_path) == _path_key(change.destination_path):
-            outcomes[target.path] = (
-                ExecutionStatus.UNCHANGED,
-                change.note or "The generated destination is the original path; no move was needed.",
-                None,
-            )
-            mappings.append(
-                PathMapping(target.path, target.path, ExecutionStatus.UNCHANGED, change.note)
-            )
+            was_skipped = change.note.casefold().startswith("skipped because")
+            outcome_status = ExecutionStatus.SKIPPED if was_skipped else ExecutionStatus.UNCHANGED
+            detail = change.note or "The generated destination is the original path; no move was needed."
+            outcomes[target.path] = (outcome_status, detail, None)
+            mappings.append(PathMapping(target.path, target.path, outcome_status, change.note))
             continue
 
         source = change.source_path

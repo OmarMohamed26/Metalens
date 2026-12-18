@@ -1186,6 +1186,13 @@ def verify_core_metadata_changes(
             problems.append(f"{item.tag} is missing after the write")
             continue
         got = _as_list(actual)
+        if isinstance(cfg, MetadataCopyConfig):
+            expected_values = _as_list(cfg.source_metadata.get(item.tag))
+            if got != expected_values:
+                problems.append(
+                    f"{item.tag} read back as {got!r}, expected copied values {expected_values!r}"
+                )
+            continue
         expected = item.proposed_value.replace("\r\n", "\n").strip()
         if got != [expected]:
             problems.append(

@@ -8,9 +8,11 @@ Raw ExifTool details live in collapsed "Technical details" areas.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+from shlex import join as shell_join
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -24,6 +26,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QProgressBar,
     QScrollArea,
     QSpinBox,
     QStackedWidget,
@@ -36,13 +39,35 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from metalens.change_plan import build_change_plan, check_file_writable
+from metalens.advanced_removal import (
+    AdvancedRemoveAllPlan,
+    RemovalAudit,
+    execute_advanced_remove_all,
+)
+from metalens.change_plan import (
+    CAMERA_DEVICE_SERIAL_TAGS,
+    IPTC_LOCATION_TAGS,
+    XMP_LOCATION_PREFIXES,
+    XMP_LOCATION_TAGS,
+    build_change_plan,
+    check_file_writable,
+)
+from metalens.core_metadata_operations import (
+    build_core_metadata_invocations,
+    core_metadata_warnings,
+    plan_core_metadata_changes,
+    validate_core_metadata_operation,
+)
 from metalens.exiftool_writer import execute_change_plan
+from metalens.extended_workflow import ExtendedOperationsPanel
+from metalens.file_operations import execute_path_changes, merge_path_changes
 from metalens.metadata import MetadataFile
 from metalens.operations import (
     BatchExecutionReport,
     ChangePlan,
+    ChangeStatus,
     CopyrightConfig,
+    ExecutionResult,
     ExecutionStatus,
     FileTarget,
     Operation,
@@ -105,6 +130,40 @@ RECOVERY_STEPS = (
 
 _LOCATION_IPTC = {"City", "Country-PrimaryLocationName", "Sub-location", "Province-State"}
 
+
+
+def _tag_selected_for_removal(tag: str, config: ScrubGpsConfig) -> bool:
+    """Return whether the selected privacy scopes would remove a planned write tag."""
+    if config.remove_gps and tag.startswith(("GPS:", "Composite:GPS")):
+        return True
+    if config.remove_camera_serial and tag in CAMERA_DEVICE_SERIAL_TAGS:
+        return True
+    if config.remove_iptc_location and tag in IPTC_LOCATION_TAGS:
+        return True
+    if config.remove_xmp_location and (
+        tag in XMP_LOCATION_TAGS
+        or any(tag.startswith(prefix) for prefix in XMP_LOCATION_PREFIXES)
+    ):
+        return True
+    if tag in config.sensitive_tags:
+        return True
+    tag_group = tag.partition(":")[0]
+    if any(
+        tag_group.casefold() == group.casefold()
+        or (group == "XMP" and tag_group.startswith("XMP-"))
+        for group in config.metadata_groups
+    ):
+        return True
+    return False
+
+
+def _canonical_tag(tag: str) -> str:
+    """Canonicalize ExifTool aliases that address the same underlying field."""
+    return {
+        "EXIF:Copyright": "IFD0:Copyright",
+        "EXIF:DateTimeOriginal": "ExifIFD:DateTimeOriginal",
+        "EXIF:CreateDate": "ExifIFD:CreateDate",
+    }.get(tag, tag)
 
 def _short(text: str, limit: int = 48) -> str:
     """Middle-elide long names; the full text stays available in tooltips."""
@@ -224,12 +283,193 @@ class _Stepper(QWidget):
             cell.style().polish(cell)
 
 
+class _BatchExecutionWorker(QObject):
+    """Run a confirmed batch away from the GUI thread and return its report."""
+
+    completed = Signal(object, object, object)
+
+    def __init__(
+        self,
+        plan: ChangePlan,
+        exiftool_path: str | None,
+        advanced_preview: AdvancedRemoveAllPlan | None,
+        destination_root: Path | None,
+    ) -> None:
+        super().__init__()
+        self.plan = plan
+        self.exiftool_path = exiftool_path
+        self.advanced_preview = advanced_preview
+        self.destination_root = destination_root
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            report, audits = _execute_confirmed_batch(
+                self.plan,
+                exiftool_path=self.exiftool_path,
+                advanced_preview=self.advanced_preview,
+                destination_root=self.destination_root,
+            )
+        except Exception as error:  # noqa: BLE001 - forwarded to the UI for an actionable message
+            self.completed.emit(None, None, error)
+        else:
+            self.completed.emit(report, audits, None)
+
+
+def _run_metadata_writer(plan: ChangePlan, exiftool_path: str | None) -> BatchExecutionReport:
+    """Keep the legacy one-argument call shape when no explicit binary is configured."""
+    if exiftool_path:
+        return execute_change_plan(plan, exiftool_path=exiftool_path)
+    return execute_change_plan(plan)
+
+
+def _combine_metadata_and_path_reports(
+    metadata_report: BatchExecutionReport,
+    path_report: BatchExecutionReport,
+    plan: ChangePlan,
+) -> BatchExecutionReport:
+    """Present metadata and filesystem stages as one per-file result contract."""
+    metadata_by_path = {result.file_path: result for result in metadata_report.results}
+    path_by_path = {result.file_path: result for result in path_report.results}
+    results: list[ExecutionResult] = []
+    for target in plan.targets:
+        metadata_result = metadata_by_path.get(target.path)
+        path_result = path_by_path.get(target.path)
+        if metadata_result is None:
+            if path_result is not None:
+                results.append(path_result)
+            continue
+        if path_result is None:
+            results.append(metadata_result)
+            continue
+
+        if metadata_result.status in {
+            ExecutionStatus.FAILED,
+            ExecutionStatus.SKIPPED,
+            ExecutionStatus.VERIFICATION_FAILED,
+        }:
+            # The path service has already refused to move this file. Preserve the
+            # more important metadata-stage status and explain the blocked move.
+            results.append(replace(
+                metadata_result,
+                summary=(metadata_result.summary + " Filesystem operation was skipped because "
+                         "the metadata stage did not complete successfully."),
+            ))
+            continue
+
+        if path_result.status is ExecutionStatus.CHANGED:
+            results.append(replace(
+                path_result,
+                summary=f"{metadata_result.summary} {path_result.summary}".strip(),
+                backup_path=metadata_result.backup_path or path_result.backup_path,
+            ))
+        elif path_result.status is ExecutionStatus.FAILED:
+            detail = path_result.error_reason or path_result.summary
+            results.append(replace(
+                path_result,
+                summary=(f"Metadata stage completed ({metadata_result.status.value.lower()}). "
+                         f"Filesystem operation failed: {detail}"),
+                error_reason=detail,
+                backup_path=metadata_result.backup_path or path_result.backup_path,
+            ))
+        elif path_result.status is ExecutionStatus.SKIPPED and metadata_result.status is ExecutionStatus.CHANGED:
+            results.append(replace(
+                metadata_result,
+                summary=(f"{metadata_result.summary} File organization was not performed: "
+                         f"{path_result.summary}"),
+            ))
+        elif path_result.status is ExecutionStatus.UNCHANGED and metadata_result.status is ExecutionStatus.CHANGED:
+            results.append(replace(
+                metadata_result,
+                summary=f"{metadata_result.summary} {path_result.summary}".strip(),
+            ))
+        else:
+            results.append(path_result)
+
+    changed = sum(result.status is ExecutionStatus.CHANGED for result in results)
+    unchanged = sum(result.status is ExecutionStatus.UNCHANGED for result in results)
+    skipped = sum(result.status is ExecutionStatus.SKIPPED for result in results)
+    failed = sum(result.status is ExecutionStatus.FAILED for result in results)
+    verification_failed = sum(
+        result.status is ExecutionStatus.VERIFICATION_FAILED for result in results
+    )
+    predicted_files = {
+        item.file_path for item in plan.items
+        if item.status in {ChangeStatus.MODIFIED, ChangeStatus.REMOVED}
+    }
+    predicted_files.update(
+        change.source_path for change in plan.path_changes
+        if change.status is ChangeStatus.MODIFIED
+    )
+    return replace(
+        path_report,
+        attempted_count=metadata_report.attempted_count + path_report.attempted_count,
+        changed_count=changed,
+        unchanged_count=unchanged,
+        failed_count=failed,
+        predicted_change_files=len(predicted_files),
+        results=results,
+        command_display=plan.command_display,
+        raw_stdout="\n".join(
+            part for part in (metadata_report.raw_stdout, path_report.raw_stdout) if part
+        ),
+        raw_stderr="\n".join(
+            part for part in (metadata_report.raw_stderr, path_report.raw_stderr) if part
+        ),
+        backup_note=(metadata_report.backup_note + " " + path_report.backup_note).strip(),
+        selected_count=len(plan.targets),
+        eligible_count=sum(target.is_writable for target in plan.targets),
+        actionable_count=len(predicted_files),
+        invocation_count=metadata_report.invocation_count + path_report.invocation_count,
+        skipped_count=skipped,
+        verification_failed_count=verification_failed,
+        path_mappings=path_report.path_mappings,
+    )
+
+
+def _execute_confirmed_batch(
+    plan: ChangePlan,
+    *,
+    exiftool_path: str | None,
+    advanced_preview: AdvancedRemoveAllPlan | None,
+    destination_root: Path | None,
+) -> tuple[BatchExecutionReport, tuple[RemovalAudit, ...] | None]:
+    """Execute metadata first, then safe path operations, after final confirmation."""
+    audits = None
+    metadata_report: BatchExecutionReport | None = None
+    if advanced_preview is not None:
+        advanced_execution = execute_advanced_remove_all(
+            advanced_preview, confirmed=True, exiftool_path=exiftool_path
+        )
+        metadata_report = advanced_execution.report
+        audits = advanced_execution.audits
+    elif plan.operations:
+        metadata_plan = replace(plan, path_changes=[])
+        metadata_report = _run_metadata_writer(metadata_plan, exiftool_path)
+
+    if plan.path_changes:
+        path_report = execute_path_changes(
+            plan,
+            confirmed=True,
+            metadata_report=metadata_report,
+            destination_root=destination_root,
+        )
+        if metadata_report is None:
+            return path_report, audits
+        return _combine_metadata_and_path_reports(metadata_report, path_report, plan), audits
+
+    if metadata_report is None:
+        raise ValueError("The confirmed plan has no executable metadata or filesystem operations.")
+    return metadata_report, audits
+
+
 class BatchWorkflowDialog(QDialog):
     """Select files, configure edits, inspect the plan, confirm, and review results."""
 
     def __init__(
         self, records: list[MetadataFile], parent: QWidget | None = None,
         preselected: set[Path] | None = None,
+        exiftool_path: str | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Review batch metadata edits")
@@ -244,9 +484,16 @@ class BatchWorkflowDialog(QDialog):
             for record in records
         ]
         self.preselected = preselected
+        self.exiftool_path = exiftool_path
         self.stamps = {t.path: self._stamp(t.path) for t in self.targets}
         self.plan: ChangePlan | None = None
         self.report: BatchExecutionReport | None = None
+        self._advanced_preview: AdvancedRemoveAllPlan | None = None
+        self._destination_root: Path | None = None
+        self._gpx_selected = False
+        self._execution_thread: QThread | None = None
+        self._execution_worker: _BatchExecutionWorker | None = None
+        self._final_removal_audits: tuple[RemovalAudit, ...] | None = None
         self._apply_style()
 
         root = QVBoxLayout(self)
@@ -586,6 +833,13 @@ class BatchWorkflowDialog(QDialog):
         self.setup_error.setAccessibleName("Configuration problem")
         box.addWidget(self.setup_error)
         layout.addWidget(section)
+        self.extended_panel = ExtendedOperationsPanel(
+            self.targets,
+            exiftool_path=self.exiftool_path,
+            targets_provider=self._selected_targets,
+            parent=page,
+        )
+        layout.addWidget(self.extended_panel)
         layout.addStretch()
 
         # Show or enable value widgets only for ticked operations.
@@ -683,19 +937,39 @@ class BatchWorkflowDialog(QDialog):
             focus.setFocus()
 
     def _make_plan(self) -> None:
+        self._advanced_preview = None
+        self._destination_root = None
         targets = self._selected_targets()
-        operations: list[Operation] = []
+        if not targets:
+            self._fail("Select at least one writable file.")
+            return
+
+        legacy_operations: list[Operation] = []
         if self.copyright_check.isChecked():
             value = self.copyright_value.text().strip()
             if not value:
                 self._fail("Enter a copyright value, or clear Set copyright.", self.copyright_value)
                 return
-            operations.append(Operation(OperationType.SET_COPYRIGHT, copyright=CopyrightConfig(value, self.overwrite_check.isChecked())))
+            legacy_operations.append(
+                Operation(
+                    OperationType.SET_COPYRIGHT,
+                    copyright=CopyrightConfig(value, self.overwrite_check.isChecked()),
+                )
+            )
         if self.date_check.isChecked():
             if not (self.date_hours.value() or self.date_minutes.value()):
                 self._fail("Enter a time shift, or clear Shift date and time.", self.date_hours)
                 return
-            operations.append(Operation(OperationType.SHIFT_DATE, shift_date=ShiftDateConfig(self.date_hours.value(), self.date_minutes.value(), self.create_date_check.isChecked())))
+            legacy_operations.append(
+                Operation(
+                    OperationType.SHIFT_DATE,
+                    shift_date=ShiftDateConfig(
+                        self.date_hours.value(),
+                        self.date_minutes.value(),
+                        self.create_date_check.isChecked(),
+                    ),
+                )
+            )
         if self.gps_check.isChecked():
             if not any((
                 self.remove_gps_check.isChecked(),
@@ -704,12 +978,140 @@ class BatchWorkflowDialog(QDialog):
             )):
                 self._fail("Select at least one metadata group to remove.", self.remove_gps_check)
                 return
-            operations.append(Operation(OperationType.SCRUB_GPS, scrub_gps=ScrubGpsConfig(self.remove_gps_check.isChecked(), self.remove_serial_check.isChecked(), self.remove_iptc_check.isChecked())))
-        if not targets or not operations:
-            self.setup_error.setText("Select at least one file and one operation.")
+            legacy_operations.append(
+                Operation(
+                    OperationType.SCRUB_GPS,
+                    scrub_gps=ScrubGpsConfig(
+                        self.remove_gps_check.isChecked(),
+                        self.remove_serial_check.isChecked(),
+                        self.remove_iptc_check.isChecked(),
+                    ),
+                )
+            )
+
+        try:
+            extended = self.extended_panel.collect_configuration(targets)
+            operations = [*legacy_operations, *extended.operations]
+            if extended.advanced_remove_all is not None:
+                if legacy_operations:
+                    raise ValueError(
+                        "Advanced remove-all is separate and cannot be combined with the original basic metadata operations."
+                    )
+                self._advanced_preview = extended.advanced_remove_all
+                plan = extended.advanced_remove_all.change_plan
+            else:
+                self._advanced_preview = None
+                # Combine overlapping selective-removal controls into one typed operation.
+                scrub_operations = [
+                    operation for operation in operations
+                    if operation.op_type is OperationType.SCRUB_GPS and operation.scrub_gps
+                ]
+                if len(scrub_operations) > 1:
+                    configs = [operation.scrub_gps for operation in scrub_operations]
+                    merged_scrub = ScrubGpsConfig(
+                        remove_gps=any(cfg.remove_gps for cfg in configs),
+                        remove_camera_serial=any(cfg.remove_camera_serial for cfg in configs),
+                        remove_iptc_location=any(cfg.remove_iptc_location for cfg in configs),
+                        remove_xmp_location=any(cfg.remove_xmp_location for cfg in configs),
+                        sensitive_tags=tuple(dict.fromkeys(tag for cfg in configs for tag in cfg.sensitive_tags)),
+                        metadata_groups=tuple(dict.fromkeys(group for cfg in configs for group in cfg.metadata_groups)),
+                        remove_icc_profile=any(cfg.remove_icc_profile for cfg in configs),
+                    )
+                    first = operations.index(scrub_operations[0])
+                    operations = [
+                        operation for operation in operations
+                        if not (operation.op_type is OperationType.SCRUB_GPS and operation.scrub_gps)
+                    ]
+                    operations.insert(first, Operation(OperationType.SCRUB_GPS, scrub_gps=merged_scrub))
+
+                if not operations and extended.path_plan is None:
+                    raise ValueError("Select at least one file operation, metadata edit, or removal action.")
+                core_operations = [
+                    operation for operation in operations
+                    if operation.op_type is OperationType.CORE_METADATA
+                ]
+                standard_operations = [
+                    operation for operation in operations
+                    if operation.op_type is not OperationType.CORE_METADATA
+                ]
+                # Core metadata has a dedicated planner and invocation builder; it is
+                # deliberately not routed through the general operation planner.
+                plan = build_change_plan(targets, standard_operations)
+                items = list(plan.items)
+                invocations = {path: list(commands) for path, commands in plan.command_invocations.items()}
+                warnings = list(plan.warnings)
+                command_lines = [plan.command_display] if plan.command_display else []
+                core_tag_owners: dict[tuple[Path, str], int] = {}
+                standard_tag_owners = {
+                    (item.file_path, _canonical_tag(item.tag))
+                    for item in plan.items
+                    if item.status in {ChangeStatus.MODIFIED, ChangeStatus.REMOVED}
+                }
+                scrub_configs = [
+                    operation.scrub_gps for operation in standard_operations
+                    if operation.op_type is OperationType.SCRUB_GPS and operation.scrub_gps
+                ]
+                for operation_index, operation in enumerate(core_operations):
+                    errors = validate_core_metadata_operation(operation, targets)
+                    if errors:
+                        raise ValueError("\n".join(errors))
+                    core_items = plan_core_metadata_changes(operation, targets)
+                    for item in core_items:
+                        if item.status not in {ChangeStatus.MODIFIED, ChangeStatus.REMOVED}:
+                            continue
+                        key = (item.file_path, _canonical_tag(item.tag))
+                        if key in standard_tag_owners:
+                            raise ValueError(
+                                f"{item.tag} in {item.file_name} is also targeted by another selected operation. "
+                                "Remove the overlapping edit or removal before previewing."
+                            )
+                        for scrub_config in scrub_configs:
+                            if _tag_selected_for_removal(item.tag, scrub_config):
+                                raise ValueError(
+                                    f"{item.tag} in {item.file_name} is selected for both writing and privacy removal. "
+                                    "Disable the conflicting operation before previewing."
+                                )
+                        previous_owner = core_tag_owners.get(key)
+                        if previous_owner is not None and previous_owner != operation_index:
+                            raise ValueError(
+                                f"More than one selected core metadata operation edits {item.tag} "
+                                f"in {item.file_name}. Remove the overlapping edit or metadata-copy category."
+                            )
+                        core_tag_owners[key] = operation_index
+                    items.extend(core_items)
+                    warnings.extend(core_metadata_warnings(operation, targets))
+                    for target in targets:
+                        invocations.setdefault(target.path, []).extend(
+                            build_core_metadata_invocations(operation, target, core_items)
+                        )
+                for target in targets:
+                    commands = invocations.get(target.path, [])
+                    core_commands = commands[len(plan.command_invocations.get(target.path, [])):]
+                    if core_commands:
+                        command_lines.append(
+                            f"{target.path.name}: " + "  |  ".join(shell_join(command) for command in core_commands)
+                        )
+                plan = replace(
+                    plan,
+                    operations=operations,
+                    items=items,
+                    command_invocations=invocations,
+                    warnings=list(dict.fromkeys(warnings)),
+                    command_display="\n".join(dict.fromkeys(line for line in command_lines if line)),
+                )
+
+            self._destination_root = extended.destination_root
+            if extended.path_plan is not None:
+                plan = merge_path_changes(plan, extended.path_plan)
+        except (OSError, ValueError, TypeError) as error:
+            self._fail(str(error))
             return
+
+        self.plan = plan
+        self._gpx_selected = any(
+            operation.op_type is OperationType.GEOTAG_GPX for operation in plan.operations
+        )
         self.setup_error.clear()
-        self.plan = build_change_plan(targets, operations)
         self._render_plan()
         self._show_page(1)
 
@@ -783,6 +1185,18 @@ class BatchWorkflowDialog(QDialog):
             column.addStretch()
             summaries.addLayout(column, 1)
         layout.addLayout(summaries)
+        self.advanced_audit_box = _Collapsible("Per-file advanced remove-all audit")
+        self.advanced_audit_label = QLabel()
+        self.advanced_audit_label.setWordWrap(True)
+        self.advanced_audit_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.advanced_audit_box.body_layout.addWidget(self.advanced_audit_label)
+        self.advanced_audit_box.hide()
+        layout.addWidget(self.advanced_audit_box)
+        self.path_preview_label = QLabel()
+        self.path_preview_label.setWordWrap(True)
+        self.path_preview_label.setProperty("role", "muted")
+        self.path_preview_label.hide()
+        layout.addWidget(self.path_preview_label)
 
         self.technical_box, self.command_preview, _copy = self._technical_box("Technical details (ExifTool command)")
         self.technical_toggle = self.technical_box.button
@@ -791,64 +1205,178 @@ class BatchWorkflowDialog(QDialog):
 
     def _preserved_text(self) -> str:
         assert self.plan is not None
-        kept = ["All metadata not listed as “Will change” or “Will remove” stays exactly as it is."]
-        for op in self.plan.operations:
-            if op.op_type is OperationType.SCRUB_GPS and op.scrub_gps:
+        kept = [
+            "All metadata not listed as scheduled for change or removal remains in place."
+        ]
+        for operation in self.plan.operations:
+            if operation.op_type is OperationType.SCRUB_GPS and operation.scrub_gps:
+                config = operation.scrub_gps
                 names = []
-                if not op.scrub_gps.remove_gps:
+                if not config.remove_gps:
                     names.append("GPS position")
-                if not op.scrub_gps.remove_camera_serial:
-                    names.append("camera serial numbers")
-                if not op.scrub_gps.remove_iptc_location:
-                    names.append("IPTC City, Country, Sub-location and State")
+                if not config.remove_camera_serial:
+                    names.append("camera and lens serial numbers")
+                if not config.remove_iptc_location:
+                    names.append("IPTC location fields")
+                if not config.remove_xmp_location:
+                    names.append("XMP location fields")
+                if not config.remove_icc_profile:
+                    names.append("embedded ICC profiles")
                 if names:
                     kept.append("Not selected for removal, so kept: " + ", ".join(names) + ".")
-            if op.op_type is OperationType.SET_COPYRIGHT and op.copyright and not op.copyright.overwrite_existing:
+                if config.metadata_groups:
+                    kept.append(
+                        "Only these additional metadata groups are selected for removal: "
+                        + ", ".join(config.metadata_groups) + ". Other groups remain."
+                    )
+                if config.sensitive_tags:
+                    kept.append(
+                        "Only these exact additional tags are selected: "
+                        + ", ".join(config.sensitive_tags) + ". Other tags remain."
+                    )
+            if operation.op_type is OperationType.SET_COPYRIGHT and operation.copyright and not operation.copyright.overwrite_existing:
                 kept.append("Existing copyright values are kept; only empty ones are filled.")
+        if self._advanced_preview is not None:
+            kept.append(
+                "Advanced remove-all is limited to visible, safely addressable metadata. "
+                "The per-file audit above identifies retained MakerNotes, RAW rendering fields, "
+                "unsupported tags, and anything that cannot be verified."
+            )
         return "\n".join(kept)
 
     def _render_plan(self) -> None:
         assert self.plan is not None
-        p = self.plan
-        changing = [i for i in p.items if i.status.value in {"MODIFIED", "REMOVED"}]
-        unchanged_rows = sum(i.status.value == "UNCHANGED" for i in p.items)
-        self.card_changes.set(p.planned_change_count, "fields will change")
-        self.card_files.set(len({i.file_path for i in changing}), "files affected")
-        self.card_blocked.set(p.blocked_file_count, "files blocked (cannot be written)")
-        self.card_unchanged.set(unchanged_rows, "rows already match or have no field")
-        self.preview_summary.setText(f"Targets: {len(p.targets)} selected · {len(p.items)} field-level rows · {p.planned_change_count} proposed changes · {p.blocked_file_count} ineligible files")
-        no_changes = p.planned_change_count == 0
-        self.no_change_notice.setText("⚠ No actionable changes are staged. No files will be written. Return to settings to adjust the operation or choose different files.")
+        plan = self.plan
+        changing_items = [
+            item for item in plan.items
+            if item.status.value in {"MODIFIED", "REMOVED"}
+        ]
+        changing_paths = [
+            change for change in plan.path_changes
+            if change.status.value == "MODIFIED"
+        ]
+        unchanged_rows = sum(item.status.value == "UNCHANGED" for item in plan.items)
+        unchanged_rows += sum(change.status.value == "UNCHANGED" for change in plan.path_changes)
+        affected = {item.file_path for item in changing_items}
+        affected.update(change.source_path for change in changing_paths)
+        self.card_changes.set(plan.planned_change_count, "metadata/path changes")
+        self.card_files.set(len(affected), "files affected")
+        self.card_blocked.set(plan.blocked_file_count, "files blocked")
+        self.card_unchanged.set(unchanged_rows, "rows already match or remain unchanged")
+        self.preview_summary.setText(
+            f"Targets: {len(plan.targets)} selected · {len(plan.items)} metadata rows · "
+            f"{len(plan.path_changes)} path rows · {plan.planned_change_count} proposed changes · "
+            f"{plan.blocked_file_count} blocked files"
+        )
+        no_changes = plan.planned_change_count == 0
+        self.no_change_notice.setText(
+            "⚠ No actionable changes are staged. No files will be written or moved. "
+            "Return to settings to adjust the operation or choose different files."
+        )
         self.no_change_notice.setVisible(no_changes)
-        visible_items = p.items if self.show_unchanged.isChecked() else [item for item in p.items if item.status.value != "UNCHANGED"]
+
         state_labels = {
-            "MODIFIED": ("✎ Will change", "change"), "REMOVED": ("✕ Will remove", "danger"),
-            "UNCHANGED": ("＝ Already matches or no matching field", None),
-            "BLOCKED": ("⛔ Blocked — file cannot be written", "warn"),
+            "MODIFIED": ("✎ Will change", "change"),
+            "REMOVED": ("✕ Will remove", "danger"),
+            "UNCHANGED": ("＝ Unchanged", None),
+            "BLOCKED": ("⛔ Blocked", "warn"),
         }
-        self.change_table.setRowCount(len(visible_items))
-        for row, item in enumerate(visible_items):
+        rows: list[tuple[str, str, str, str, str, str, Path, str | None]] = []
+        for item in plan.items:
+            if item.status.value == "UNCHANGED" and not self.show_unchanged.isChecked():
+                continue
             label, tone = state_labels.get(item.status.value, (item.status.value, None))
-            current = str(item.current_value)
-            proposed = str(item.proposed_value)
-            vals = [item.file_name, item.tag, current or "(empty)", proposed or "(empty)", label, item.note]
-            for col, value in enumerate(vals):
+            rows.append((
+                item.file_name, item.tag, str(item.current_value) or "(empty)",
+                str(item.proposed_value) or "(empty)", label, item.note,
+                item.file_path, tone,
+            ))
+        # Path previews always show every source and destination, including blocked files.
+        for change in plan.path_changes:
+            label, tone = state_labels.get(change.status.value, (change.status.value, None))
+            if change.status.value == "MODIFIED":
+                label = "↗ Will rename/move"
+            elif change.note.casefold().startswith("skipped because"):
+                label, tone = "Skipped by missing-value policy", "warn"
+            rows.append((
+                change.source_path.name, "Destination path", str(change.source_path),
+                str(change.destination_path), label, change.note,
+                change.source_path, tone,
+            ))
+        self.change_table.setRowCount(len(rows))
+        for row_index, (file_name, field, current, proposed, label, note, path, tone) in enumerate(rows):
+            values = [file_name, field, current, proposed, label, note]
+            for col, value in enumerate(values):
                 cell = QTableWidgetItem(str(value))
                 cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                cell.setToolTip(f"{item.file_path}\n{value}" if col == 0 else str(value))
+                cell.setToolTip(f"{path}\n{value}" if col == 0 else str(value))
                 if tone:
                     cell.setBackground(_tint(tone))
                 if col == 4:
                     font = cell.font()
                     font.setBold(True)
                     cell.setFont(font)
-                self.change_table.setItem(row, col, cell)
+                self.change_table.setItem(row_index, col, cell)
         self.change_table.resizeRowsToContents()
-        scope = [f"• {s.action}: {s.group_label} ({s.present_in_count}/{s.total_files} files)" for s in p.removal_scope]
+
+        scope = [
+            f"• {item.action}: {item.group_label} ({item.present_in_count}/{item.total_files} files)"
+            for item in plan.removal_scope
+        ]
         self.scope_label.setText("\n".join(scope) if scope else "No metadata removal selected.")
         self.preserved_label.setText(self._preserved_text())
-        self.plan_warnings.setText("\n".join(f"• {w}" for w in p.warnings) if p.warnings else "No planner warnings.")
-        self.command_preview.setText(p.command_display)
+        self.plan_warnings.setText(
+            "\n".join(f"• {warning}" for warning in plan.warnings)
+            if plan.warnings else "No planner warnings."
+        )
+        self.command_preview.setText(plan.command_display)
+
+        if self._advanced_preview is not None:
+            audit_lines: list[str] = []
+            for audit in self._advanced_preview.audits:
+                audit_lines.append(str(audit.file_path))
+                audit_lines.append("  Scheduled for removal: " + (", ".join(audit.scheduled_for_removal) or "none"))
+                audit_lines.append("  Metadata that remains: " + (", ".join(audit.metadata_that_remains) or "none"))
+                audit_lines.append("  Unsupported: " + (", ".join(audit.unsupported_tags) or "none"))
+                audit_lines.append("  Cannot be verified: " + (", ".join(audit.cannot_be_verified) or "none"))
+                audit_lines.extend("  Note: " + note for note in audit.notes)
+            self.advanced_audit_label.setText("\n".join(audit_lines))
+            self.advanced_audit_box.show()
+        else:
+            self.advanced_audit_label.clear()
+            self.advanced_audit_box.hide()
+
+        path_lines = []
+        if plan.path_changes:
+            path_lines.append("Filesystem plan (source → proposed destination):")
+            path_lines.extend(
+                f"{change.status.value}: {change.source_path} → {change.destination_path} — {change.note}"
+                for change in plan.path_changes
+            )
+        if self._gpx_selected:
+            gpx_items = [
+                item for item in plan.items
+                if item.operation_type is OperationType.GEOTAG_GPX
+            ]
+            matched = {
+                item.file_path for item in gpx_items
+                if item.tag.startswith("GPS:") and item.status.value == "MODIFIED"
+            }
+            unmatched = {
+                item.file_path: item.note for item in gpx_items
+                if item.tag == "GPX match"
+            }
+            missing_time = [
+                path.name for path, note in unmatched.items()
+                if "capture timestamp" in note.casefold() or "date" in note.casefold()
+            ]
+            path_lines.append(
+                f"GPX matching: {len(matched)} file(s) matched; {len(unmatched)} unmatched/blocked; "
+                f"{len(missing_time)} without a usable capture timestamp."
+            )
+            path_lines.extend(f"{path.name}: {note}" for path, note in unmatched.items())
+        self.path_preview_label.setText("\n".join(path_lines))
+        self.path_preview_label.setVisible(bool(path_lines))
 
     # ----------------------------------------------------------- confirmation
     def _build_confirmation(self) -> None:
@@ -931,6 +1459,11 @@ class BatchWorkflowDialog(QDialog):
         self.confirm_ack = QCheckBox("I reviewed the staged changes, target files and safety information.")
         self.confirm_ack.toggled.connect(self._update_execute_enabled)
         outer.addWidget(self.confirm_ack)
+        self.execution_progress = QProgressBar()
+        self.execution_progress.setRange(0, 0)
+        self.execution_progress.setTextVisible(False)
+        self.execution_progress.hide()
+        outer.addWidget(self.execution_progress)
         self.execute_error = QLabel()
         self.execute_error.setWordWrap(True)
         self.execute_error.setProperty("role", "error")
@@ -939,14 +1472,17 @@ class BatchWorkflowDialog(QDialog):
 
     def _show_confirmation(self) -> None:
         assert self.plan is not None
-        p = self.plan
+        plan = self.plan
         self.confirm_tree.clear()
-        if p.planned_change_count == 0:
-            self.confirm_banner.setText("Nothing to write")
-            self.confirm_summary.setText("No actionable changes are staged. No files will be written. Return to settings to change the operation or choose different files.")
+        if plan.planned_change_count == 0:
+            self.confirm_banner.setText("Nothing to write or move")
+            self.confirm_summary.setText(
+                "No actionable changes are staged. No files will be written or moved. "
+                "Return to settings to change the operation or choose different files."
+            )
             for label in (self.confirm_scope, self.confirm_kept, self.confirm_warnings):
                 label.clear()
-            self.confirm_backup.setText("No files will be edited, so no backups will be created.")
+            self.confirm_backup.setText("No files will be edited or moved, so no backups or destinations are created.")
             self.confirm_command.clear()
             for card in (self.confirm_card_files, self.confirm_card_changes, self.confirm_card_blocked):
                 card.set(0)
@@ -954,117 +1490,252 @@ class BatchWorkflowDialog(QDialog):
             self.execute_error.clear()
             self._show_page(2)
             return
-        operations = []
-        for op in p.operations:
-            if op.op_type is OperationType.SET_COPYRIGHT and op.copyright:
-                mode = "replace existing" if op.copyright.overwrite_existing else "fill empty only"
-                operations.append(f"• Set copyright to {op.copyright.value!r} ({mode})")
-            elif op.op_type is OperationType.SHIFT_DATE and op.shift_date:
-                create_date = "; also EXIF:CreateDate" if op.shift_date.include_create_date else ""
-                operations.append(f"• Shift EXIF:DateTimeOriginal by {op.shift_date.hours:+d}h {op.shift_date.minutes:+d}m{create_date}")
-            elif op.op_type is OperationType.SCRUB_GPS and op.scrub_gps:
+
+        operations: list[str] = []
+        for operation in plan.operations:
+            if operation.op_type is OperationType.SET_COPYRIGHT and operation.copyright:
+                mode = "replace existing" if operation.copyright.overwrite_existing else "fill empty only"
+                operations.append(f"• Set copyright to {operation.copyright.value!r} ({mode})")
+            elif operation.op_type is OperationType.SHIFT_DATE and operation.shift_date:
+                create_date = "; also EXIF:CreateDate" if operation.shift_date.include_create_date else ""
+                operations.append(
+                    f"• Shift EXIF:DateTimeOriginal by {operation.shift_date.hours:+d}h "
+                    f"{operation.shift_date.minutes:+d}m{create_date}"
+                )
+            elif operation.op_type is OperationType.CORE_METADATA:
+                operations.append("• Apply selected core metadata field, keyword, date, or copy edits")
+            elif operation.op_type is OperationType.SCRUB_GPS and operation.scrub_gps:
                 groups = []
-                if op.scrub_gps.remove_gps:
-                    groups.append("GPS:*")
-                if op.scrub_gps.remove_camera_serial:
-                    groups.append("camera serial numbers")
-                if op.scrub_gps.remove_iptc_location:
-                    groups.append("IPTC location text")
-                operations.append("• Remove " + (", ".join(groups) if groups else "(no groups selected)"))
-        blocked = [i for i in p.items if i.status.value == "BLOCKED"]
-        changing = [i for i in p.items if i.status.value in {"MODIFIED", "REMOVED"}]
-        scope = "; ".join(
-            f"{item.action}: {item.group_label} ({item.present_in_count}/{item.total_files} files)"
-            for item in p.removal_scope
-        ) or "No metadata removal selected."
-        changes_by_file: dict[Path, list] = {}
-        for item in changing:
-            changes_by_file.setdefault(item.file_path, []).append(item)
-        blocked_paths = {i.file_path for i in blocked}
-        self.confirm_banner.setText(
-            f"You are about to edit {len(changes_by_file)} file(s) in place"
+                config = operation.scrub_gps
+                if config.remove_gps:
+                    groups.append("GPS metadata")
+                if config.remove_camera_serial:
+                    groups.append("camera/lens serial numbers")
+                if config.remove_iptc_location:
+                    groups.append("IPTC location")
+                if config.remove_xmp_location:
+                    groups.append("XMP location")
+                groups.extend(config.metadata_groups)
+                groups.extend(config.sensitive_tags)
+                if config.remove_icc_profile:
+                    groups.append("ICC profiles")
+                operations.append("• Remove " + (", ".join(groups) if groups else "selected metadata"))
+            elif operation.op_type is OperationType.SET_GPS:
+                operations.append("• Assign the selected manual GPS coordinates")
+            elif operation.op_type is OperationType.GEOTAG_GPX:
+                operations.append("• Geotag matching files using the selected GPX track")
+            elif operation.op_type is OperationType.SET_ORIENTATION and operation.orientation:
+                operations.append(
+                    f"• Set EXIF orientation to {operation.orientation.value}: "
+                    f"{ORIENTATION_LABELS[operation.orientation.value]} (metadata only)"
+                )
+            elif operation.op_type is OperationType.SET_ICC_PROFILE and operation.icc_profile:
+                verb = "Import" if operation.icc_profile.source_kind.value == "import_file" else "Copy"
+                operations.append(f"• {verb} ICC profile from {operation.icc_profile.source_path}")
+
+        if self._advanced_preview is not None:
+            operations.append("• Advanced remove-all metadata audit and removal (destructive)")
+        if plan.path_changes:
+            label = "organize files into directories" if self._destination_root is not None else "rename files using metadata"
+            operations.append(f"• {label} ({sum(change.status is ChangeStatus.MODIFIED for change in plan.path_changes)} destination changes planned)")
+
+        changing_items = [
+            item for item in plan.items
+            if item.status in {ChangeStatus.MODIFIED, ChangeStatus.REMOVED}
+        ]
+        changing_paths = [
+            change for change in plan.path_changes if change.status is ChangeStatus.MODIFIED
+        ]
+        affected_paths = {item.file_path for item in changing_items}
+        affected_paths.update(change.source_path for change in changing_paths)
+        blocked_items = [item for item in plan.items if item.status is ChangeStatus.BLOCKED]
+        blocked_paths = {item.file_path for item in blocked_items}
+        blocked_paths.update(
+            change.source_path for change in plan.path_changes
+            if change.status is ChangeStatus.BLOCKED
         )
-        self.confirm_card_files.set(len(changes_by_file), "files will be edited")
-        self.confirm_card_changes.set(len(changing), "fields will change")
+
+        self.confirm_banner.setText(
+            f"You are about to apply {plan.planned_change_count} metadata/path change(s) "
+            f"across {len(affected_paths)} file(s)"
+        )
+        self.confirm_card_files.set(len(affected_paths), "files expected to change")
+        self.confirm_card_changes.set(plan.planned_change_count, "metadata/path changes")
         self.confirm_card_blocked.set(len(blocked_paths), "files blocked")
         self.confirm_summary.setText(
             "\n".join(operations)
-            + f"\nExpected field changes: {len(changing)}  ·  Blocked field rows: {len(blocked)}"
+            + f"\nExpected metadata field changes: {len(changing_items)}"
+            + f"\nExpected path changes: {len(changing_paths)}"
+            + f"\nBlocked metadata rows: {len(blocked_items)}"
+            + f"\nBlocked path operations: {sum(change.status is ChangeStatus.BLOCKED for change in plan.path_changes)}"
+            + f"\nSelected files: {len(plan.targets)}"
         )
+        scope = "; ".join(
+            f"{item.action}: {item.group_label} ({item.present_in_count}/{item.total_files} files)"
+            for item in plan.removal_scope
+        ) or "No metadata removal selected."
         self.confirm_scope.setText(scope)
         self.confirm_kept.setText(self._preserved_text())
-        self.confirm_warnings.setText("\n".join(f"• {w}" for w in p.warnings) if p.warnings else "None")
-        for target in p.targets:
-            changes = changes_by_file.get(target.path, [])
+        warning_lines = list(plan.warnings)
+        if self._advanced_preview is not None:
+            warning_lines.extend(self._advanced_preview.warnings)
+        self.confirm_warnings.setText(
+            "\n".join(f"• {warning}" for warning in dict.fromkeys(warning_lines))
+            if warning_lines else "None"
+        )
+
+        changes_by_file: dict[Path, list] = {}
+        for item in changing_items:
+            changes_by_file.setdefault(item.file_path, []).append(item)
+        paths_by_file = {change.source_path: change for change in plan.path_changes}
+        for target in plan.targets:
+            metadata_changes = changes_by_file.get(target.path, [])
+            path_change = paths_by_file.get(target.path)
+            file_changes = len(metadata_changes) + int(
+                path_change is not None and path_change.status is ChangeStatus.MODIFIED
+            )
             if not target.is_writable:
-                text, tone = f"⛔ {_short(target.path.name, 40)} — cannot be edited (no write access)", "warn"
-            elif changes:
-                text, tone = f"✎ {_short(target.path.name, 40)} — {len(changes)} change(s)", "change"
+                text = f"⛔ {_short(target.path.name, 40)} — cannot be edited (no write access)"
+                tone = "warn"
+            elif file_changes:
+                text = f"✎ {_short(target.path.name, 40)} — {file_changes} planned change(s)"
+                tone = "change"
             else:
-                text, tone = f"＝ {_short(target.path.name, 40)} — nothing to change", None
+                text = f"＝ {_short(target.path.name, 40)} — nothing to change"
+                tone = None
             top = QTreeWidgetItem([text, "", ""])
             top.setToolTip(0, str(target.path))
             if tone:
-                for col in range(3):
-                    top.setBackground(col, _tint(tone, 0.12))
+                for column in range(3):
+                    top.setBackground(column, _tint(tone, 0.12))
             self.confirm_tree.addTopLevelItem(top)
-            for item in changes:
-                child = QTreeWidgetItem([item.tag, str(item.current_value) or "(empty)", str(item.proposed_value) or "(empty)"])
-                for col in range(3):
-                    child.setToolTip(col, child.text(col))
+            for item in metadata_changes:
+                child = QTreeWidgetItem([
+                    item.tag,
+                    str(item.current_value) or "(empty)",
+                    str(item.proposed_value) or "(empty)",
+                ])
+                for column in range(3):
+                    child.setToolTip(column, child.text(column))
                 top.addChild(child)
-        if len(p.targets) <= 6:
+            if path_change is not None:
+                path_label = "Destination path"
+                path_child = QTreeWidgetItem([
+                    path_label,
+                    str(path_change.source_path),
+                    str(path_change.destination_path),
+                ])
+                path_child.setToolTip(1, str(path_change.source_path))
+                path_child.setToolTip(2, path_change.note or str(path_change.destination_path))
+                top.addChild(path_child)
+
+        if len(plan.targets) <= 6:
             self.confirm_tree.expandAll()
-        output_folders = "\n".join(sorted({str(target.path.parent) for target in p.targets}))
-        old = [f"{path}_original" for path in changes_by_file if Path(f"{path}_original").exists()]
-        backups = (
-            "⚠ Earlier backups exist and will be kept. No new backup of the current version is made. "
-            "Copy these files first if you need the current version:\n" + "\n".join(old)
-            if old else
-            "An “_original” backup is created beside each changed file. It keeps all pre-edit metadata, "
-            "including fields selected for removal."
-        )
-        self.confirm_backup.setText(f"Edited in place in:\n{output_folders}\n\n{backups}")
-        self.confirm_command.setText(p.command_display)
+
+        backup_parts: list[str] = []
+        metadata_change_paths = sorted({item.file_path for item in changing_items}, key=str)
+        if metadata_change_paths:
+            old = [f"{path}_original" for path in metadata_change_paths if Path(f"{path}_original").exists()]
+            if old:
+                backup_parts.append(
+                    "⚠ Earlier _original backups exist and will be kept; no new current-version backup "
+                    "is guaranteed for those files:\n" + "\n".join(old)
+                )
+            else:
+                backup_parts.append(
+                    "ExifTool creates an _original backup beside each file changed by the metadata stage. "
+                    "Backups retain the original metadata, including fields selected for removal."
+                )
+        if plan.path_changes:
+            if self._destination_root is not None:
+                backup_parts.append(f"Files will be moved under: {self._destination_root}")
+            else:
+                backup_parts.append("Renamed files remain in their original directories.")
+            backup_parts.append(
+                "Filesystem operations do not create additional backups. Where metadata edits run first, "
+                "their _original backup remains beside the source path while the edited file is moved. "
+                "A failed/skipped/verification-failed metadata stage prevents that file from moving."
+            )
+        if not backup_parts:
+            backup_parts.append("No metadata backups or filesystem path changes are expected.")
+        self.confirm_backup.setText("\n\n".join(backup_parts))
+        self.confirm_command.setText(plan.command_display)
         self.confirm_ack.setChecked(False)
         self.execute_button.setEnabled(False)
-        self.execute_error.setProperty("role", "error" if not changing else "muted")
+        self.execute_error.setProperty("role", "error" if plan.planned_change_count == 0 else "muted")
         self.execute_error.setText(
             "No writable file has an actionable change. Nothing can be written."
-            if not changing else "Tick the acknowledgement above to enable the confirm button."
+            if plan.planned_change_count == 0
+            else "Tick the acknowledgement above to enable the confirm button."
         )
         self.execute_error.style().unpolish(self.execute_error)
         self.execute_error.style().polish(self.execute_error)
         self._show_page(2)
 
     def _update_execute_enabled(self, acknowledged: bool) -> None:
-        if self.plan is None or self.plan.planned_change_count == 0:
+        if self.plan is None or self.plan.planned_change_count == 0 or self._execution_thread is not None:
             self.execute_button.setEnabled(False)
             return
-        actionable = any(i.status.value in {"MODIFIED", "REMOVED"} for i in self.plan.items)
-        self.execute_button.setEnabled(acknowledged and actionable)
-        if acknowledged and actionable:
+        self.execute_button.setEnabled(acknowledged)
+        if acknowledged:
             self.execute_error.clear()
 
     def _execute(self) -> None:
         if not self.confirm_ack.isChecked():
             self.execute_error.setText("Review the confirmation and check the acknowledgement to continue.")
             return
-        assert self.plan is not None
-        if any(self._stamp(t.path) != self.stamps[t.path] for t in self.plan.targets):
-            self.execute_error.setText("A file changed on disk since it was read. Close this window and review the edits again.")
+        if self.plan is None:
             return
+        if self._execution_thread is not None:
+            return
+        if any(self._stamp(target.path) != self.stamps[target.path] for target in self.plan.targets):
+            self.execute_error.setText(
+                "A file changed on disk since it was read. Close this window and review the edits again."
+            )
+            return
+
         self.execute_button.setEnabled(False)
-        self.execute_error.setText("Running ExifTool for eligible files…")
+        self.confirm_ack.setEnabled(False)
+        self.execution_progress.show()
+        self.execute_error.setProperty("role", "muted")
+        self.execute_error.setText("Executing the confirmed batch… The application remains responsive.")
         self.execute_error.repaint()
-        try:
-            self.report = execute_change_plan(self.plan)
-        except Exception as exc:  # noqa: BLE001 - shown to the user, nothing is hidden
+        self._execution_thread = QThread(self)
+        self._execution_worker = _BatchExecutionWorker(
+            self.plan,
+            self.exiftool_path,
+            self._advanced_preview,
+            self._destination_root,
+        )
+        self._execution_worker.moveToThread(self._execution_thread)
+        self._execution_thread.started.connect(self._execution_worker.run)
+        self._execution_worker.completed.connect(self._on_execution_completed)
+        self._execution_worker.completed.connect(self._execution_thread.quit)
+        self._execution_worker.completed.connect(self._execution_worker.deleteLater)
+        self._execution_thread.finished.connect(self._on_execution_thread_finished)
+        self._execution_thread.finished.connect(self._execution_thread.deleteLater)
+        self._execution_thread.start()
+
+    @Slot(object, object, object)
+    def _on_execution_completed(self, report, audits, error) -> None:
+        self.execution_progress.hide()
+        if error is not None:
             self.execute_button.setEnabled(True)
-            self.execute_error.setText(f"Execution could not start or complete: {exc}")
+            self.confirm_ack.setEnabled(True)
+            self.execute_error.setProperty("role", "error")
+            self.execute_error.setText(f"Execution could not start or complete: {error}")
+            self.execute_error.style().unpolish(self.execute_error)
+            self.execute_error.style().polish(self.execute_error)
             return
+        self.report = report
+        self._final_removal_audits = audits
         self._render_results()
         self._show_page(3)
+
+    @Slot()
+    def _on_execution_thread_finished(self) -> None:
+        self._execution_thread = None
+        self._execution_worker = None
 
     # ---------------------------------------------------------------- results
     def _build_results(self) -> None:
@@ -1078,19 +1749,25 @@ class BatchWorkflowDialog(QDialog):
         cards = QHBoxLayout()
         self.card_done = _StatCard("changed", "ok")
         self.card_same = _StatCard("unchanged", "neutral")
+        self.card_skipped = _StatCard("skipped", "warn")
         self.card_failed = _StatCard("failed", "danger")
-        for card in (self.card_done, self.card_same, self.card_failed):
+        self.card_verification_failed = _StatCard("verification failed", "danger")
+        for card in (
+            self.card_done, self.card_same, self.card_skipped,
+            self.card_failed, self.card_verification_failed,
+        ):
             cards.addWidget(card)
         layout.addLayout(cards)
         self.result_summary = QLabel()
         self.result_summary.setProperty("role", "muted")
         layout.addWidget(self.result_summary)
         layout.addWidget(self._muted(
-            "✔ Changed: the edit was written.   ＝ Unchanged: Metalens did not edit this file because it already matched "
-            "or had no matching fields.   ✖ Failed: the edit could not be completed; see the reason."
+            "✔ Changed: a metadata edit or path operation completed.   ＝ Unchanged: no edit was needed. "
+            "Skipped: the operation was deliberately not run.   Failed: execution failed. "
+            "Verification failed: a write ran but could not be confirmed."
         ))
         self.result_table = QTableWidget(0, 4)
-        self.result_table.setHorizontalHeaderLabels(["File", "Result", "Why", "Backup"])
+        self.result_table.setHorizontalHeaderLabels(["File / destination", "Result", "Why", "Backup"])
         self.result_table.setWordWrap(True)
         self.result_table.verticalHeader().hide()
         self.result_table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
@@ -1133,68 +1810,125 @@ class BatchWorkflowDialog(QDialog):
 
     def _render_results(self) -> None:
         assert self.report is not None
-        r = self.report
-        self.card_done.set(r.changed_count)
-        self.card_same.set(r.unchanged_count)
-        self.card_failed.set(r.failed_count)
-        self.result_summary.setText(f"Results — {r.changed_count} changed · {r.unchanged_count} unchanged (no edit was needed) · {r.failed_count} failed · {r.attempted_count} attempted")
-        plain = {
-            ExecutionStatus.CHANGED: ("✔ Changed", "The edit was written to this file.", "ok"),
-            ExecutionStatus.UNCHANGED: ("＝ Unchanged", "Not edited: it already matched the request or had no matching fields.", None),
-            ExecutionStatus.FAILED: ("✖ Failed", "The edit could not be completed.", "danger"),
+        report = self.report
+        self.card_done.set(report.changed_count)
+        self.card_same.set(report.unchanged_count)
+        self.card_skipped.set(report.skipped_count)
+        self.card_failed.set(report.failed_count)
+        self.card_verification_failed.set(report.verification_failed_count)
+        self.result_summary.setText(
+            f"Results — {report.changed_count} changed · {report.unchanged_count} unchanged · "
+            f"{report.skipped_count} skipped · {report.failed_count} failed · "
+            f"{report.verification_failed_count} verification failed · "
+            f"{report.attempted_count} write/move attempt(s)"
+        )
+        status_labels = {
+            ExecutionStatus.CHANGED: ("CHANGED", "A metadata edit or filesystem operation completed.", "ok"),
+            ExecutionStatus.UNCHANGED: ("UNCHANGED", "No edit was needed for this file.", None),
+            ExecutionStatus.SKIPPED: ("SKIPPED", "The operation was not run for this file.", "warn"),
+            ExecutionStatus.FAILED: ("FAILED", "The operation could not be completed.", "danger"),
+            ExecutionStatus.VERIFICATION_FAILED: (
+                "VERIFICATION FAILED", "A write was attempted, but the resulting metadata could not be verified.", "danger"
+            ),
         }
-        self.result_table.setRowCount(len(r.results))
-        missing_backup = []
-        for row, result in enumerate(r.results):
-            label, reason, tone = plain.get(result.status, (result.status.value, "", None))
+        destinations = {
+            mapping.source_path: mapping.destination_path
+            for mapping in report.path_mappings
+            if mapping.status is ExecutionStatus.CHANGED
+        }
+        self.result_table.setRowCount(len(report.results))
+        missing_backup: list[str] = []
+        metadata_writes_were_planned = bool(self.plan and any(
+            item.status in {ChangeStatus.MODIFIED, ChangeStatus.REMOVED}
+            for item in self.plan.items
+        ))
+        for row, result in enumerate(report.results):
+            label, explanation, tone = status_labels[result.status]
             detail = result.error_reason or result.summary
-            why = reason if not detail or detail == reason else f"{reason} {detail}"
+            why = explanation if not detail or detail == explanation else f"{explanation} {detail}"
+            final_path = destinations.get(result.file_path)
+            file_label = (
+                f"{result.file_path.name} → {final_path}"
+                if final_path is not None else result.file_name
+            )
             if result.backup_path:
-                backup = f"{_short(Path(result.backup_path).name, 34)}"
-            elif result.status == ExecutionStatus.CHANGED:
+                backup = _short(Path(result.backup_path).name, 34)
+            elif result.status is ExecutionStatus.CHANGED and metadata_writes_were_planned:
                 backup = "No backup reported"
                 missing_backup.append(result.file_name)
+            elif result.status is ExecutionStatus.CHANGED and report.path_mappings:
+                backup = "— path move; no backup"
             else:
                 backup = "— none"
-            vals = [result.file_name, label, why, backup]
-            for col, value in enumerate(vals):
+            values = [file_label, label, why, backup]
+            for column, value in enumerate(values):
                 cell = QTableWidgetItem(value)
                 cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                full = str(result.backup_path) if col == 3 and result.backup_path else (str(result.file_path) if col == 0 else value)
-                cell.setToolTip(full)
+                if column == 0:
+                    cell.setToolTip(str(final_path or result.file_path))
+                elif column == 3 and result.backup_path:
+                    cell.setToolTip(str(result.backup_path))
+                else:
+                    cell.setToolTip(value)
                 if tone:
                     cell.setBackground(_tint(tone))
-                if col == 1:
+                if column == 1:
                     font = cell.font()
                     font.setBold(True)
                     cell.setFont(font)
-                self.result_table.setItem(row, col, cell)
+                self.result_table.setItem(row, column, cell)
+
         self.result_table.resizeRowsToContents()
         rows_height = sum(self.result_table.rowHeight(i) for i in range(self.result_table.rowCount()))
-        self.result_table.setFixedHeight(max(90, min(320, rows_height + self.result_table.horizontalHeader().height() + 6)))
-        backups = [Path(res.backup_path) for res in r.results if res.backup_path]
-        dirs = sorted({str(result.file_path.parent) for result in r.results})
-        locations = "\n".join(dirs) if dirs else str(r.output_directory)
-        text = f"Edited in place. Output folders:\n{locations}\n\n"
+        self.result_table.setFixedHeight(
+            max(90, min(360, rows_height + self.result_table.horizontalHeader().height() + 6))
+        )
+        backups = [Path(result.backup_path) for result in report.results if result.backup_path]
+        if report.path_mappings:
+            moved = [
+                mapping for mapping in report.path_mappings
+                if mapping.status is ExecutionStatus.CHANGED
+            ]
+            locations = "\n".join(
+                f"{mapping.source_path} → {mapping.destination_path}" for mapping in moved
+            ) or str(report.output_directory)
+            text = f"Filesystem destinations:\n{locations}\n\n"
+        else:
+            folders = sorted({str(result.file_path.parent) for result in report.results})
+            text = "Output folders:\n" + ("\n".join(folders) if folders else str(report.output_directory)) + "\n\n"
         if backups:
             text += (
-                f"{len(backups)} backup file(s) were saved in the same folder, each named like “<file>_original”, "
-                "next to the file it protects. Hover a Backup cell for its full path."
+                f"{len(backups)} metadata backup file(s) were reported. They may retain original sensitive metadata. "
+                "Hover a Backup cell for its full path."
             )
+        elif report.path_mappings and not metadata_writes_were_planned:
+            text += "Path-only rename/move operations do not create backup files."
         else:
             text += "No backups were reported."
         if missing_backup:
             text += "\n⚠ No backup was reported for: " + ", ".join(missing_backup) + "."
+        if report.backup_note:
+            text += "\n\n" + report.backup_note
         self.output_location.setText(text)
-        # Technical details: collapsed unless they explain a failure or warning.
-        self.result_command.setText(r.command_display)
+
+        self.result_command.setText(report.command_display)
         streams = []
-        if r.raw_stdout.strip():
-            streams.append(f"ExifTool output:\n{r.raw_stdout.strip()}")
-        if r.raw_stderr.strip():
-            streams.append(f"ExifTool messages (stderr):\n{r.raw_stderr.strip()}")
-        self.raw_output.setText("\n\n".join(streams) if streams else "ExifTool produced no additional output.")
-        self.technical_results_toggle.setChecked(bool(r.failed_count or r.raw_stderr.strip()))
+        if report.raw_stdout.strip():
+            streams.append(f"ExifTool output:\n{report.raw_stdout.strip()}")
+        if report.raw_stderr.strip():
+            streams.append(f"Execution messages (stderr):\n{report.raw_stderr.strip()}")
+        if self._final_removal_audits:
+            streams.append("Final advanced removal audit:")
+            for audit in self._final_removal_audits:
+                streams.append(
+                    f"{audit.file_path}: still unverified: "
+                    + (", ".join(audit.cannot_be_verified) or "none")
+                )
+                streams.extend(f"  {note}" for note in audit.notes)
+        self.raw_output.setText("\n\n".join(streams) if streams else "No additional execution output was reported.")
+        self.technical_results_toggle.setChecked(
+            bool(report.failed_count or report.verification_failed_count or report.raw_stderr.strip())
+        )
 
     # ------------------------------------------------------------ nav / pages
     def _build_footer(self) -> QWidget:
