@@ -42,6 +42,64 @@ drop-down to sort or filter by its values; filters across columns combine and
 can be cleared from the header menu. Click a header to sort, and drag any table
 header to reorder columns.
 
+## Extended metadata workflow
+
+The **Review batch edits…** control on the comparison window opens the extended
+metadata services in five focused configuration tabs while preserving the existing
+MetaLens comparison screen and four-step batch flow:
+
+- **Basic metadata:** edit supported creator, rights, title, description, caption,
+  comment, PDF text, and keyword fields. Choose Replace, Fill Empty, or Clear
+  where supported; apply signed date/time shifts; or selectively copy metadata
+  categories and additional tags from another file. Field compatibility is
+  validated per selected file, and overlapping logical fields are reported.
+- **GPS & orientation:** assign signed decimal latitude/longitude and optional
+  altitude in metres; match images to a selected GPX track with a configurable
+  time offset; or set any of the eight EXIF orientation values. Orientation
+  changes the metadata value only and does not rotate image pixels.
+- **Color profile:** inspect an embedded ICC profile, import an ICC/ICM file, or
+  copy a profile from another file. Profile parsing/validation and target format
+  compatibility are checked before execution. ICC removal is an explicit
+  privacy-removal choice and cannot be combined with profile replacement.
+- **Privacy & removal:** selectively remove GPS, camera/lens serial numbers,
+  IPTC/XMP location, approved metadata groups, exact sensitive tags, or an ICC
+  profile. The separate advanced remove-all audit shows planned removal,
+  retained information, unsupported/unverifiable fields, and limitations before
+  a second final confirmation.
+- **File organization:** preview metadata-based filename templates and
+  date/tag-based directory structures. Choose policies for missing values,
+  ambiguous time zones, and destination collisions. Existing destinations are
+  never overwritten; blocked and skipped files are identified in the preview.
+
+The batch wizard remains the safety boundary. Step 1 configures compatible
+operations without writing files; Step 2 previews field-level changes, removal
+scope/audits, and every proposed path; Step 3 summarizes the batch and requires
+explicit confirmation; Step 4 reports changed, unchanged, skipped, failed, and
+verification-failed files. Advanced remove-all additionally requires an initial
+acknowledgement and its own final confirmation.
+
+When metadata edits and path operations are combined, metadata is written and
+verified first. Rename/move operations run only for files whose metadata stage
+completed successfully; metadata failures, skipped writes, and verification
+failures prevent the corresponding move. Filesystem operations are non-overwriting
+and report final path mappings so the comparison table and previews can refresh.
+
+### Destructive-removal and compatibility notes
+
+Advanced remove-all is destructive and is not guaranteed secure sanitization.
+ExifTool backups may retain the original sensitive metadata. Some PDF metadata
+cannot be removed or verified in the same way as image metadata. RAW files may
+retain important MakerNotes, rendering instructions, calibration data, or other
+format-specific information. The audit describes the backend's actual plan and
+limitations; review it before confirming. Removing an ICC profile can alter
+color appearance, and not every format supports every metadata field or profile
+operation. Unsupported fields are blocked or reported rather than silently
+claimed as changed.
+
+See **Backup & Recovery Behavior** below for the behavior of ExifTool's
+`_original` backups. Those backups are exact pre-edit files and may still contain
+metadata selected for removal.
+
 ## Requirements
 
 - Python 3.10 or newer

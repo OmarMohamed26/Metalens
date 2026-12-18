@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -151,7 +152,7 @@ def test_scrub_plan_exposes_each_removed_location_field(tmp_path: Path) -> None:
     assert rows["IPTC:City"].proposed_value == "(removed)"
 
 
-def test_execution_reconciles_changed_unchanged_and_failed(
+def test_execution_reconciles_invoked_verified_unchanged_and_skipped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     targets = _make_targets(tmp_path)
@@ -166,21 +167,44 @@ def test_execution_reconciles_changed_unchanged_and_failed(
         "metalens.exiftool_writer.resolve_exiftool_binary", lambda _: "exiftool"
     )
 
+    write_calls: list[list[str]] = []
+
     def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
         target_file = Path(cmd[-1])
-        # Simulate ExifTool creating _original backup
+        if "-json" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    [{"SourceFile": str(target_file), "EXIF:Copyright": "2026 Studio"}]
+                ),
+                stderr="",
+            )
+        # Simulate ExifTool creating a backup; the writer then reads the file back.
+        write_calls.append(cmd)
         Path(f"{target_file}_original").write_bytes(b"backup")
-        return subprocess.CompletedProcess(
-            cmd, 0, stdout="    1 image files updated\n", stderr=""
-        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", fake_run)
 
     report = execute_change_plan(plan)
-    assert report.attempted_count == 3
+    assert report.selected_count == 3
+    assert report.eligible_count == 2
+    assert report.actionable_count == 1
+    assert report.attempted_count == 1
+    assert report.invocation_count == 1
     assert report.changed_count == 1
     assert report.unchanged_count == 1
-    assert report.failed_count == 1
+    assert report.skipped_count == 1
+    assert report.failed_count == 0
+    assert write_calls == [
+        ["exiftool", *plan.command_invocations[targets[0].path][0][1:]]
+    ]
+    assert [result.status.value for result in report.results] == [
+        "CHANGED",
+        "UNCHANGED",
+        "SKIPPED",
+    ]
 
     os.chmod(tmp_path / "IMG_0416.jpg", 0o644)
 
@@ -217,3 +241,121 @@ def test_real_exiftool_execution_on_disposable_file(tmp_path: Path) -> None:
     report = execute_change_plan(plan)
     assert report.changed_count == 1
     assert (tmp_path / "disposable.jpg_original").exists()
+
+
+def test_fill_empty_uses_literal_assignment_with_scoped_condition(tmp_path: Path) -> None:
+    image = tmp_path / "-named image.jpg"
+    image.write_bytes(b"image")
+    plan = build_change_plan(
+        [
+            FileTarget(
+                path=image,
+                is_writable=True,
+                metadata={"EXIF:Copyright": ""},
+            )
+        ],
+        [
+            Operation(
+                OperationType.SET_COPYRIGHT,
+                copyright=CopyrightConfig(
+                    value="2026 Studio", overwrite_existing=False
+                ),
+            )
+        ],
+    )
+
+    invocations = plan.command_invocations[image]
+    assert len(invocations) == 1
+    command = invocations[0]
+    assert "-if" in command
+    assert "not $EXIF:Copyright" in command
+    assert "-EXIF:Copyright=2026 Studio" in command
+    assert "-EXIF:Copyright<=2026 Studio" not in command
+    assert command[-2:] == ["--", str(image)]
+    assert "--" in plan.command_display
+
+
+def test_fill_empty_guard_does_not_suppress_other_operations(tmp_path: Path) -> None:
+    image = tmp_path / "multi.jpg"
+    image.write_bytes(b"image")
+    plan = build_change_plan(
+        [
+            FileTarget(
+                path=image,
+                is_writable=True,
+                metadata={
+                    "EXIF:Copyright": "",
+                    "EXIF:DateTimeOriginal": "2026:03:28 14:15:02",
+                },
+            )
+        ],
+        [
+            Operation(
+                OperationType.SET_COPYRIGHT,
+                copyright=CopyrightConfig(
+                    value="2026 Studio", overwrite_existing=False
+                ),
+            ),
+            Operation(
+                OperationType.SHIFT_DATE,
+                shift_date=ShiftDateConfig(hours=1),
+            ),
+        ],
+    )
+
+    commands = plan.command_invocations[image]
+    assert len(commands) == 2
+    assert all(command[-2:] == ["--", str(image)] for command in commands)
+    guarded = next(command for command in commands if "-if" in command)
+    unguarded = next(command for command in commands if "-if" not in command)
+    assert "-EXIF:Copyright=2026 Studio" in guarded
+    assert any(argument.startswith("-EXIF:DateTimeOriginal+=") for argument in unguarded)
+
+
+def test_operation_accepts_feature_specific_extension_payload() -> None:
+    payload = {"creator": "Example Author"}
+    operation = Operation(
+        OperationType.CORE_METADATA,
+        extension_config=payload,
+    )
+
+    assert operation.op_type is OperationType.CORE_METADATA
+    assert operation.extension_config is payload
+
+
+def test_readback_mismatch_is_not_reported_as_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = tmp_path / "mismatch.jpg"
+    image.write_bytes(b"image")
+    plan = build_change_plan(
+        [FileTarget(path=image, metadata={"EXIF:Copyright": "Old"})],
+        [
+            Operation(
+                OperationType.SET_COPYRIGHT,
+                copyright=CopyrightConfig(value="New"),
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        "metalens.exiftool_writer.resolve_exiftool_binary",
+        lambda configured_path=None: "/tools/exiftool",
+    )
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if "-json" in cmd:
+            output = json.dumps(
+                [{"SourceFile": str(image), "EXIF:Copyright": "Still old"}]
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+        Path(f"{image}_original").write_bytes(b"backup")
+        return subprocess.CompletedProcess(cmd, 0, stdout="write complete", stderr="")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    report = execute_change_plan(plan, exiftool_path="/tools/exiftool")
+
+    assert report.attempted_count == 1
+    assert report.changed_count == 0
+    assert report.verification_failed_count == 1
+    assert report.results[0].status.value == "VERIFICATION_FAILED"
+    assert "expected 'New'" in report.results[0].error_reason

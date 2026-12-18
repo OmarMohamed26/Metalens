@@ -8,26 +8,26 @@ from metalens.operations import (
     ChangeStatus,
     ExecutionResult,
     ExecutionStatus,
+    PathMapping,
 )
 
 BACKUP_EXPLANATION = (
-    "'<filename>_original' files are backups. If one already existed, ExifTool keeps it, "
-    "so it may be older than your latest edit. Backups may still contain removed metadata. "
-    "Metalens has no undo. To recover:\n"
-    "1. Copy the backup into a new, separate folder.\n"
-    "2. Rename that copy to the original filename.\n"
-    "3. Open it and check it is the version you want.\n"
-    "4. Only then decide whether to replace the edited file. Keep both until verified."
+    "ExifTool normally preserves the pre-edit file as '<filename>_original'. "
+    "MetaLens reports a backup only when a new or updated backup is detected. "
+    "Backups retain pre-edit metadata, which may include GPS coordinates or device identifiers."
 )
 
 
 def reconcile_results(
     plan: ChangePlan,
-    per_file_outcomes: dict[Path, tuple[ExecutionStatus, str]],
+    per_file_outcomes: dict[Path, tuple[ExecutionStatus, str, Path | None]],
+    invoked_files: set[Path],
+    invocation_count: int,
     raw_stdout: str,
     raw_stderr: str,
+    path_mappings: list[PathMapping] | None = None,
 ) -> BatchExecutionReport:
-    """Reconcile planned changes with actual ExifTool execution results (M2-F01, M2-F06, M2-F09)."""
+    """Reconcile plan rows with process outcomes and verified backup paths."""
     results: list[ExecutionResult] = []
     predicted_files = {
         item.file_path
@@ -36,14 +36,19 @@ def reconcile_results(
     }
 
     for target in plan.targets:
-        status, detail = per_file_outcomes.get(
+        status, detail, backup_path = per_file_outcomes.get(
             target.path,
-            (ExecutionStatus.FAILED, "No execution outcome recorded for file."),
+            (
+                ExecutionStatus.FAILED,
+                "No execution outcome was recorded for this file.",
+                None,
+            ),
         )
-        backup_candidate = Path(f"{target.path}_original")
-        backup_path = backup_candidate if backup_candidate.exists() else None
-
-        error_reason = detail if status == ExecutionStatus.FAILED else ""
+        error_reason = (
+            detail
+            if status in (ExecutionStatus.FAILED, ExecutionStatus.VERIFICATION_FAILED)
+            else ""
+        )
         results.append(
             ExecutionResult(
                 file_path=target.path,
@@ -55,13 +60,22 @@ def reconcile_results(
             )
         )
 
-    changed_count = sum(1 for r in results if r.status == ExecutionStatus.CHANGED)
-    unchanged_count = sum(1 for r in results if r.status == ExecutionStatus.UNCHANGED)
-    failed_count = sum(1 for r in results if r.status == ExecutionStatus.FAILED)
-    output_dir = plan.targets[0].path.parent if plan.targets else Path(".")
+    changed_count = sum(1 for result in results if result.status is ExecutionStatus.CHANGED)
+    unchanged_count = sum(
+        1 for result in results if result.status is ExecutionStatus.UNCHANGED
+    )
+    skipped_count = sum(1 for result in results if result.status is ExecutionStatus.SKIPPED)
+    failed_count = sum(1 for result in results if result.status is ExecutionStatus.FAILED)
+    verification_failed_count = sum(
+        1
+        for result in results
+        if result.status is ExecutionStatus.VERIFICATION_FAILED
+    )
+    output_directories = {target.path.parent for target in plan.targets}
+    output_dir = next(iter(output_directories)) if len(output_directories) == 1 else Path(".")
 
     return BatchExecutionReport(
-        attempted_count=len(results),
+        attempted_count=len(invoked_files),
         changed_count=changed_count,
         unchanged_count=unchanged_count,
         failed_count=failed_count,
@@ -72,4 +86,11 @@ def reconcile_results(
         raw_stdout=raw_stdout,
         raw_stderr=raw_stderr,
         backup_note=BACKUP_EXPLANATION,
+        selected_count=len(plan.targets),
+        eligible_count=sum(1 for target in plan.targets if target.is_writable),
+        actionable_count=len(predicted_files),
+        invocation_count=invocation_count,
+        skipped_count=skipped_count,
+        verification_failed_count=verification_failed_count,
+        path_mappings=list(path_mappings or []),
     )
