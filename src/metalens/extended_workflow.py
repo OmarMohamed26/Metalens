@@ -39,7 +39,6 @@ from metalens.advanced_removal import (
     AdvancedRemoveAllPlan,
     build_advanced_remove_all_plan,
 )
-from metalens.change_plan import build_directory_organization_plan, build_rename_plan
 from metalens.core_metadata_operations import (
     COPY_CATEGORIES,
     DATE_FIELDS,
@@ -57,6 +56,8 @@ from metalens.core_metadata_operations import (
 )
 from metalens.file_operations import (
     AmbiguousTimezonePolicy,
+    build_directory_organization_plan,
+    build_rename_plan,
     CollisionPolicy,
     DirectoryOrganizationConfig,
     MissingValuePolicy,
@@ -84,7 +85,6 @@ from metalens.operations import (
     ScrubGpsConfig,
 )
 
-
 @dataclass
 class _FieldControl:
     enabled: QCheckBox
@@ -92,7 +92,6 @@ class _FieldControl:
     editor: QWidget
     standards: dict[str, QCheckBox]
     definition: FieldDefinition
-
 
 @dataclass(frozen=True)
 class ExtendedWorkflowConfig:
@@ -103,14 +102,12 @@ class ExtendedWorkflowConfig:
     path_plan: ChangePlan | None
     destination_root: Path | None
 
-
 def _scrollable(widget: QWidget) -> QScrollArea:
     area = QScrollArea()
     area.setWidgetResizable(True)
     area.setFrameShape(QFrame.Shape.NoFrame)
     area.setWidget(widget)
     return area
-
 
 def _read_metadata(path: Path, exiftool_path: str | None) -> dict[str, object]:
     """Read one source file with the application's configured ExifTool binary."""
@@ -135,7 +132,6 @@ def _read_metadata(path: Path, exiftool_path: str | None) -> dict[str, object]:
     if len(records) != 1:
         raise ValueError("ExifTool did not return exactly one metadata record.")
     return records[0].tags
-
 
 class ExtendedOperationsPanel(QWidget):
     """Tabbed editor for backend capabilities beyond the original basic batch UI."""
@@ -967,9 +963,9 @@ class ExtendedOperationsPanel(QWidget):
             if not inspected.present or inspected.info is None:
                 raise ValueError(inspected.detail)
             info = inspected.info
-            metadata = {
-                "ICC_Profile": "present",
-                "ICC-header:ColorSpace": info.color_space,
+            metadata: dict[str, object] = {
+                    "ICC_Profile": "present",
+                    "ICC-header:ColorSpace": info.color_space,
             }
             self.icc_details.setText(
                 f"Validated source profile: version {info.version}; color space {info.color_space}; "
@@ -1037,35 +1033,65 @@ class ExtendedOperationsPanel(QWidget):
         mode = self.path_mode.currentData()
         if mode == "none":
             return None, None
-        policy = self.missing_policy.currentData()
-        fallback = self.fallback_value.text() if policy is MissingValuePolicy.FALLBACK else None
+        raw_policy = self.missing_policy.currentData()
+        if not isinstance(raw_policy, MissingValuePolicy):
+            raise ValueError("Select a valid missing-metadata policy.")
+        policy = raw_policy
+
+        raw_timezone_policy = self.timezone_policy.currentData()
+        if not isinstance(raw_timezone_policy, AmbiguousTimezonePolicy):
+            raise ValueError("Select a valid timezone policy.")
+        timezone_policy = raw_timezone_policy
+
+        raw_collision = self.collision_policy.currentData()
+        if not isinstance(raw_collision, CollisionPolicy):
+            raise ValueError("Select a valid collision policy.")
+        collision = raw_collision
+
+        fallback = (
+            self.fallback_value.text()
+            if policy is MissingValuePolicy.FALLBACK
+            else None
+        )
+
         if policy is MissingValuePolicy.FALLBACK and not (fallback or "").strip():
-            raise ValueError("Enter a fallback value because the missing-metadata policy is set to Fallback.")
-        timezone_policy = self.timezone_policy.currentData()
-        fixed_offset = self.fixed_offset.value() if timezone_policy is AmbiguousTimezonePolicy.ASSUME_FIXED_OFFSET else None
-        collision = self.collision_policy.currentData()
-        common = dict(
+            raise ValueError(
+                "Enter a fallback value because the missing-metadata policy is set to Fallback."
+            )
+
+        fixed_offset: int | None = (
+            self.fixed_offset.value()
+            if timezone_policy is AmbiguousTimezonePolicy.ASSUME_FIXED_OFFSET
+            else None
+        )
+
+        if mode == "rename":
+            config = RenameTemplateConfig(
+                filename_template=self.rename_template.text(),
+                missing_value_policy=policy,
+                fallback_value=fallback,
+                ambiguous_timezone_policy=timezone_policy,
+                fixed_timezone_offset_minutes=fixed_offset,
+                collision_policy=collision,
+            )
+            return build_rename_plan(targets, config), None
+
+        root_text = self.destination_root.text().strip()
+        if not root_text:
+            raise ValueError("Choose a destination root directory for file organization.")
+
+        root = Path(root_text).expanduser().resolve(strict=False)
+
+        config = DirectoryOrganizationConfig(
+            destination_root=root,
+            folder_template=self.directory_template.text(),
             missing_value_policy=policy,
             fallback_value=fallback,
             ambiguous_timezone_policy=timezone_policy,
             fixed_timezone_offset_minutes=fixed_offset,
             collision_policy=collision,
         )
-        if mode == "rename":
-            config = RenameTemplateConfig(
-                filename_template=self.rename_template.text(),
-                **common,
-            )
-            return build_rename_plan(targets, config), None
-        root_text = self.destination_root.text().strip()
-        if not root_text:
-            raise ValueError("Choose a destination root directory for file organization.")
-        root = Path(root_text).expanduser().resolve(strict=False)
-        config = DirectoryOrganizationConfig(
-            destination_root=root,
-            folder_template=self.directory_template.text(),
-            **common,
-        )
+
         return build_directory_organization_plan(targets, config), root
 
     def collect_configuration(self, targets: list[FileTarget]) -> ExtendedWorkflowConfig:
